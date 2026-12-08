@@ -1,4 +1,5 @@
 import argparse
+import errno
 import hashlib
 import hmac
 import json
@@ -11,6 +12,7 @@ import sys
 import tempfile
 import threading
 import time
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
@@ -26,7 +28,40 @@ PROCESSOR = Path(__file__).with_name("uniqualizer-4.py").resolve()
 def write_json(path, data):
     temp = path.with_suffix(".tmp")
     temp.write_text(json.dumps(data), encoding="utf-8")
-    temp.replace(path)
+    retry_locked(lambda: temp.replace(path))
+
+
+def sharing_violation(error):
+    code = getattr(error, "winerror", None)
+    # Windows' CRT open() can reduce a sharing violation to errno EACCES.
+    return code in {32, 33} or (os.name == "nt" and code is None and error.errno == errno.EACCES)
+
+
+def retry_locked(action):
+    for delay in (0.1, 0.25, 0.5, 1, 2):
+        try:
+            return action()
+        except OSError as error:
+            if not sharing_violation(error):
+                raise
+            time.sleep(delay)
+    return action()
+
+
+@contextmanager
+def lock_data(root):
+    # Hold this handle for the server lifetime, including startup cleanup.
+    with (root / ".server.lock").open("a+b") as lock:
+        try:
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as error:
+            raise RuntimeError(f"LAN Uniqualizer is already using this data directory: {root}") from error
+        yield
 
 
 def processing_error(log, error):
@@ -69,24 +104,27 @@ def process(job, encoder):
     clips = job / "clips"
     with tempfile.TemporaryFile(mode="w+b") as log:
         try:
-            remove_path(clips)
+            retry_locked(lambda: remove_path(clips))
             subprocess.run(
                 [sys.executable, "-X", "utf8", str(PROCESSOR), "--input", "input", "--keep-source",
                  "--encoder", encoder, "--no-report"],
                 cwd=job, stdout=log, stderr=subprocess.STDOUT, check=True, timeout=14400,
             )
             output, = clips.glob("*.mp4")
-            probe = subprocess.check_output(
-                ["ffprobe", "-v", "error", "-select_streams", "v:0",
-                 "-show_entries", "stream=codec_type", "-of", "csv=p=0", str(output)],
-                timeout=60, stderr=subprocess.PIPE,
-            )
-            if probe.strip() != b"video":
-                raise ValueError("В готовом MP4 нет видеодорожки")
-            with output.open("rb") as stream:
-                digest = hashlib.file_digest(stream, "sha256").hexdigest()
+            def inspect_output():
+                with output.open("rb") as stream:
+                    probe = subprocess.check_output(
+                        ["ffprobe", "-v", "error", "-select_streams", "v:0",
+                         "-show_entries", "stream=codec_type", "-of", "csv=p=0", str(output)],
+                        timeout=60, stderr=subprocess.PIPE,
+                    )
+                    if probe.strip() != b"video":
+                        raise ValueError("В готовом MP4 нет видеодорожки")
+                    return hashlib.file_digest(stream, "sha256").hexdigest(), output.stat().st_size
+
+            digest, size = retry_locked(inspect_output)
             return {"status": "ready", "name": output.name,
-                    "size": output.stat().st_size, "sha256": digest}
+                    "size": size, "sha256": digest}
         except Exception as error:
             detail = processing_error(log, error)
             logging.error("Job %s: %s", job.name, " ".join(detail.split())[-400:])
@@ -129,6 +167,8 @@ def worker(server, encoder):
             try:
                 with server.upload_lock:
                     status = read_state(state.parent).get("status")
+                    if status == "delivered" and server.downloads.get(state.parent.name):
+                        continue
                     if status == "delivered" or (sweep and status in {"ready", "failed"}):
                         cleanup(state.parent, status)
                     if status not in {"queued", "processing"}:
@@ -139,7 +179,8 @@ def worker(server, encoder):
                     write_json(state, result)
                     cleanup(state.parent, result["status"])
             except (OSError, ValueError) as error:
-                logging.error("Job %s: %s", state.parent.name, error)
+                if not sharing_violation(error):
+                    logging.error("Job %s: %s", state.parent.name, error)
 
 
 def auto_update(server):
@@ -150,7 +191,7 @@ def auto_update(server):
                 print(f"Update {release.name} downloaded. Waiting for the queue to finish.", flush=True)
                 while True:
                     with server.upload_lock:
-                        busy = server.uploading or any(
+                        busy = server.uploading or server.downloads or any(
                             read_state(path.parent).get("status") in {"queued", "processing"}
                             for path in server.root.glob("*/state.json")
                         )
@@ -192,7 +233,8 @@ class Handler(BaseHTTPRequestHandler):
         if not self.authorize():
             return
         if self.path == "/v1/health":
-            self.reply(200, {"version": 1, "result_ack": True})
+            self.reply(200, {"version": 1, "result_ack": True,
+                             "server_version": ".".join(map(str, updater.current(updater.ROOT)))})
             return
         route = re.fullmatch(r"/v1/jobs/([0-9a-f]{32})(/result)?", self.path)
         if not route:
@@ -209,17 +251,31 @@ class Handler(BaseHTTPRequestHandler):
         elif data["status"] != "ready":
             self.reply(409, data)
         else:
+            with self.server.upload_lock:
+                if read_state(job).get("status") != "ready":
+                    self.reply(404, {})
+                    return
+                self.server.downloads[job.name] = self.server.downloads.get(job.name, 0) + 1
             try:
-                stream = (job / "clips" / data["name"]).open("rb")
-            except FileNotFoundError:
-                self.reply(404, {})
-                return
-            with stream:
-                self.send_response(200)
-                self.send_header("Content-Type", "video/mp4")
-                self.send_header("Content-Length", str(data["size"]))
-                self.end_headers()
-                shutil.copyfileobj(stream, self.wfile, CHUNK)
+                try:
+                    stream = retry_locked(lambda: (job / "clips" / data["name"]).open("rb"))
+                except OSError as error:
+                    if not sharing_violation(error):
+                        raise
+                    self.reply(503, {"error": "Готовый MP4 временно недоступен. Повторите скачивание."})
+                    return
+                with stream:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "video/mp4")
+                    self.send_header("Content-Length", str(data["size"]))
+                    self.end_headers()
+                    shutil.copyfileobj(stream, self.wfile, CHUNK)
+            finally:
+                with self.server.upload_lock:
+                    self.server.downloads[job.name] -= 1
+                    if not self.server.downloads[job.name]:
+                        del self.server.downloads[job.name]
+                    self.server.wake.set()
 
     def do_DELETE(self):
         if not self.authorize():
@@ -328,13 +384,14 @@ def main():
         parser.error("ffmpeg and ffprobe must be on PATH")
     root = args.data.resolve()
     root.mkdir(parents=True, exist_ok=True)
-    with Server((args.host, args.port), Handler) as server:
+    with lock_data(root), Server((args.host, args.port), Handler) as server:
         startup_cleanup(root)
         server.root = root
         server.token = token
         server.max_bytes = args.max_mib * 1024 * 1024
         server.upload_lock = threading.Lock()
         server.uploading = set()
+        server.downloads = {}
         server.accepting_uploads = True
         server.restart_for_update = False
         server.wake = threading.Event()
@@ -347,4 +404,8 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except (RuntimeError, OSError) as error:
+        logging.error("%s", error)
+        sys.exit(1)

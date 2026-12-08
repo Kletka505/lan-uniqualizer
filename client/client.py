@@ -89,6 +89,68 @@ def save_key(key):
     temp.replace(SAVED_KEY)
 
 
+def put_clipboard(widget, text):
+    if text:
+        widget.clipboard_clear()
+        widget.clipboard_append(text)
+
+
+def bind_clipboard(widget, readonly=False):
+    def copy():
+        try:
+            text = widget.get("sel.first", "sel.last") if readonly else (
+                widget.get()[widget.index("sel.first"):widget.index("sel.last")]
+            )
+        except tk.TclError:
+            return
+        put_clipboard(widget, text)
+
+    def select_all():
+        if readonly:
+            widget.tag_add("sel", "1.0", "end-1c")
+        else:
+            widget.selection_range(0, tk.END)
+
+    def cut():
+        if widget.selection_present():
+            copy()
+            widget.delete("sel.first", "sel.last")
+
+    def paste():
+        widget.event_generate("<<Paste>>")
+
+    actions = {"c": copy, "a": select_all}
+    menu = tk.Menu(widget, tearoff=False)
+    menu.add_command(label="Копировать", command=copy)
+    if not readonly:
+        actions.update({"x": cut, "v": paste})
+        menu.add_command(label="Вырезать", command=cut)
+        menu.add_command(label="Вставить", command=paste)
+    menu.add_command(label="Выделить всё", command=select_all)
+    if readonly:
+        menu.add_command(label="Копировать весь журнал",
+                         command=lambda: put_clipboard(widget, widget.get("1.0", "end-1c")))
+
+    def shortcut(event):
+        # The Cyrillic keysym changes with the keyboard layout, but the Windows VK does not.
+        windows_keys = {65: "a", 67: "c", 86: "v", 88: "x"}
+        key = windows_keys.get(event.keycode, event.keysym.lower()) if os.name == "nt" else event.keysym.lower()
+        if action := actions.get(key):
+            action()
+            return "break"
+
+    def context_menu(event):
+        widget.focus_set()
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            menu.grab_release()
+        return "break"
+
+    widget.bind("<Control-KeyPress>", shortcut)
+    widget.bind("<Button-3>", context_menu)
+
+
 def fingerprint(path):
     if path.is_symlink():
         raise ValueError("Исходный файл стал символической ссылкой")
@@ -152,8 +214,11 @@ def deliver(batch, job, token, stop):
             result = json.load(response)
     check_stop(stop)
     if result["status"] == "failed":
+        detail = result["error"]
+        if "Проверьте processor.log" in detail:
+            detail = f"{detail}\nЗадача: {job['id']} (ответ старого сервера или сохранённая ошибка)"
         job["id"] = uuid.uuid4().hex
-        raise ValueError(result["error"])
+        raise ValueError(detail)
     name = result["name"]
     if not re.fullmatch(r"[a-zA-Z0-9_ -][a-zA-Z0-9_. -]*\.mp4", name, re.I):
         raise ValueError("Недопустимое имя файла от сервера")
@@ -205,7 +270,13 @@ def run(batch, token, events, stop):
     try:
         check_stop(stop)
         with request(batch["server"], token, "/v1/health") as response:
-            confirms_results = json.load(response).get("result_ack", False)
+            health = json.load(response)
+        confirms_results = health.get("result_ack", False)
+        server_version = health.get("server_version")
+        if server_version:
+            events.put(("log", f"Версия сервера: {server_version}"))
+        else:
+            events.put(("log", "Сервер не сообщает версию. Проверьте, что запущен обновлённый экземпляр."))
         errors = 0
         for index, job in enumerate(batch["jobs"], 1):
             if stop.is_set():
@@ -219,7 +290,15 @@ def run(batch, token, events, stop):
                     break
                 except urllib.error.HTTPError as error:
                     errors += 1
-                    events.put(("log", f"  Сервер вернул ошибку HTTP {error.code}"))
+                    detail = f"Сервер вернул ошибку HTTP {error.code}"
+                    with error:
+                        try:
+                            body = json.loads(error.read(4096))
+                            if isinstance(body, dict):
+                                detail = body.get("error", detail)
+                        except (OSError, ValueError):
+                            pass
+                    events.put(("log", f"  {detail}"))
                     if error.code == 401:
                         break
                 except (urllib.error.URLError, TimeoutError) as error:
@@ -304,9 +383,9 @@ def main():
         ("Папка с видео", source), ("Папка результатов", destination),
     ]):
         ttk.Label(frame, text=label).grid(row=row, column=0, sticky="w", pady=4)
-        ttk.Entry(frame, textvariable=field, show="*" if row == 1 else "").grid(
-            row=row, column=1, sticky="ew", padx=8,
-        )
+        entry = ttk.Entry(frame, textvariable=field, show="*" if row == 1 else "", exportselection=False)
+        entry.grid(row=row, column=1, sticky="ew", padx=8)
+        bind_clipboard(entry)
         if row >= 2:
             ttk.Button(frame, text="Выбрать…", command=lambda field=field: choose(field)).grid(
                 row=row, column=2,
@@ -316,8 +395,9 @@ def main():
     modes.grid(row=4, column=0, columnspan=3, sticky="w", pady=8)
     ttk.Radiobutton(modes, text="Сохранить исходники", variable=mode, value="save").pack(side="left")
     ttk.Radiobutton(modes, text="Заменить исходники", variable=mode, value="replace").pack(side="left")
-    log = tk.Text(frame, state="disabled", wrap="word", height=12)
+    log = tk.Text(frame, state="disabled", wrap="word", height=12, exportselection=False)
     log.grid(row=6, column=0, columnspan=3, sticky="nsew", pady=(10, 0))
+    bind_clipboard(log, readonly=True)
 
     def remember_key():
         try:
@@ -402,26 +482,42 @@ def main():
     stop_button = ttk.Button(actions, text="Стоп", command=stop_batch, state="disabled")
     stop_button.pack(side="left", padx=(0, 8))
 
-    def check_updates():
-        begin.state(["disabled"])
-        resume_button.state(["disabled"])
-        update_button.state(["disabled"])
-        events.put(("log", "Проверяю обновления на GitHub…"))
+    checking_updates = False
+
+    def check_updates(automatic=False):
+        nonlocal checking_updates
+        if checking_updates:
+            if not automatic:
+                events.put(("log", "Проверка уже идёт. Дождитесь результата и снова нажмите «Обновить»."))
+            return
+        checking_updates = True
+        if not automatic:
+            begin.state(["disabled"])
+            resume_button.state(["disabled"])
+            update_button.state(["disabled"])
+            events.put(("log", "Проверяю обновления на GitHub…"))
 
         def fetch_update():
             try:
-                path = updater.check("client")
-                events.put(("update", path.name if path else ""))
+                cached = updater.selected("client", updater.ROOT)
+                path = cached if cached != updater.ROOT else updater.check("client")
+                events.put(("startup_update" if automatic else "update", path.name if path else ""))
             except Exception as error:
-                events.put(("log", f"Не удалось обновить клиент: {error}"))
-                events.put(("finish", ""))
+                if automatic:
+                    events.put(("startup_update", ""))
+                else:
+                    events.put(("log", f"Не удалось обновить клиент: {error}"))
+                    events.put(("update_failed", ""))
 
         threading.Thread(target=fetch_update, daemon=True).start()
 
     update_button = ttk.Button(actions, text="Обновить", command=check_updates)
     update_button.pack(side="left")
+    ttk.Button(actions, text="Копировать журнал",
+               command=lambda: put_clipboard(log, log.get("1.0", "end-1c"))).pack(side="left", padx=8)
 
     def refresh():
+        nonlocal checking_updates
         while not events.empty():
             kind, message = events.get_nowait()
             if kind == "finish":
@@ -429,7 +525,16 @@ def main():
                 resume_button.state(["!disabled"] if MANIFEST.exists() else ["disabled"])
                 update_button.state(["!disabled"])
                 stop_button.state(["disabled"])
+            elif kind == "startup_update":
+                checking_updates = False
+                if message:
+                    events.put(("log", f"Версия {message} скачана для текущего пользователя Windows. "
+                                "Нажмите «Обновить» или перезапустите клиент."))
+            elif kind == "update_failed":
+                checking_updates = False
+                events.put(("finish", ""))
             elif kind == "update":
+                checking_updates = False
                 if message:
                     try:
                         remember_key()
@@ -449,6 +554,7 @@ def main():
         root.after(100, refresh)
 
     refresh()
+    root.after(500, lambda: check_updates(automatic=True))
     root.mainloop()
 
 
