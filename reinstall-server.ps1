@@ -54,6 +54,24 @@ function Get-ServerListeners {
         Select-Object -ExpandProperty OwningProcess -Unique
 }
 
+function Get-ServerCommand([string]$Name, [string]$CommandLine) {
+    if ($Name -notmatch '^python(?:w|[0-9.]*)\.exe$') { return }
+    $entry = [regex]::Match($CommandLine,
+        '(?i)(?:^|\s)(?:"(?<file>[^"]+[\\/]server[\\/]server\.py)"|(?<file>[^"\s]+[\\/]server[\\/]server\.py))(?=\s|$)')
+    if (-not $entry.Success) { return }
+    $roots = @()
+    $data = [regex]::Match($CommandLine,
+        '(?i)(?:^|\s)--data(?:=|\s+)(?:"(?<path>[^"]+)"|(?<path>[^"\s]+))(?=\s|$)')
+    if ($data.Success -and $data.Groups['path'].Value -match '^[A-Za-z]:[\\/].*[\\/]server[\\/]data[\\/]?$') {
+        $roots += Split-Path -Parent (Split-Path -Parent ($data.Groups['path'].Value.TrimEnd('\', '/')))
+    }
+    $file = $entry.Groups['file'].Value
+    if ($file -match '^[A-Za-z]:[\\/]') {
+        $roots += Split-Path -Parent (Split-Path -Parent $file)
+    }
+    return [pscustomobject]@{ Roots = $roots; Line = $CommandLine.Replace('/', '\') }
+}
+
 try {
     $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
     $principal = New-Object Security.Principal.WindowsPrincipal($identity)
@@ -69,10 +87,23 @@ try {
     $candidates = @($OldFolder)
     if ($task) { $candidates += @($task.Actions | Select-Object -ExpandProperty WorkingDirectory) }
     if ($desktop) { $candidates += (Join-Path $desktop 'lan-uniqualizer-codex-initial-release') }
+    if (-not ($Plan -and $OldFolder)) {
+        foreach ($listenerId in @(Get-ServerListeners)) {
+            $owner = Get-CimInstance Win32_Process -Filter "ProcessId = $listenerId"
+            if ($owner) {
+                $command = Get-ServerCommand $owner.Name ([string]$owner.CommandLine)
+                if ($command) { $candidates += $command.Roots }
+            }
+        }
+    }
     $legacy = foreach ($path in ($candidates | Where-Object { $_ } | Select-Object -Unique)) {
         if (-not (Test-Path -LiteralPath $path)) { continue }
         $full = Resolve-PlainDirectory $path
-        if ($full -eq $destination -or $full -eq $PSScriptRoot) { continue }
+        if ($full -eq $destination -or (Test-InDirectory $full $cache)) { continue }
+        if ($full -eq $PSScriptRoot -and $path -ne $OldFolder) { continue }
+        if (Test-InDirectory $PSScriptRoot $full) {
+            throw "Extract the new ZIP into a different folder before reinstalling: $full"
+        }
         if ((Test-Path -LiteralPath (Join-Path $full 'server\server.py') -PathType Leaf) -and
             (Test-Path -LiteralPath (Join-Path $full 'start.ps1') -PathType Leaf)) {
             $full
@@ -99,18 +130,18 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Dependency check failed; the old installation has not been stopped or removed.' }
 
     if ($task) {
+        $wasActive = $task.State -in @('Running', 'Queued')
         Disable-ScheduledTask -InputObject $task | Out-Null
-        Stop-ScheduledTask -InputObject $task
+        if ($wasActive) { Stop-ScheduledTask -InputObject $task }
     }
     foreach ($listenerId in @(Get-ServerListeners)) {
         $owner = Get-CimInstance Win32_Process -Filter "ProcessId = $listenerId"
         if (-not $owner) { continue }
-        $line = [string]$owner.CommandLine
-        $matchesRoot = $roots | Where-Object {
-            $line.IndexOf($_.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase) -ge 0
-        }
-        if ($owner.Name -notmatch '^python(?:w|[0-9.]*)\.exe$' -or
-            $line -notmatch '[\\/]server[\\/]server\.py(?:["\s]|$)' -or -not $matchesRoot) {
+        $command = Get-ServerCommand $owner.Name ([string]$owner.CommandLine)
+        $matchesRoot = $command -and ($roots | Where-Object {
+            $command.Line.IndexOf($_.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase) -ge 0
+        })
+        if (-not $matchesRoot) {
             throw "Port 8765 is used by an unrecognized process (PID $listenerId). No files were removed."
         }
         Stop-Process -Id $listenerId -ErrorAction Stop
