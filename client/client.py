@@ -1,3 +1,4 @@
+import ctypes
 import hashlib
 import json
 import os
@@ -19,9 +20,11 @@ import updater
 
 CHUNK = 1024 * 1024
 DEFAULT_SERVER = "http://192.168.3.108:8765"
+DEFAULT_TOKEN = "12345678"
 EXTENSIONS = {".mp4", ".mov", ".avi", ".mkv", ".wmv", ".flv", ".webm", ".m4v", ".3gp"}
 APP_DATA = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "LAN Uniqualizer"
 MANIFEST = APP_DATA / "batch.json"
+SAVED_KEY = APP_DATA / "access-key.dpapi"
 HTTP = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
@@ -48,6 +51,42 @@ def save(batch):
     temp = MANIFEST.with_suffix(".tmp")
     temp.write_text(json.dumps(batch, ensure_ascii=False), encoding="utf-8")
     temp.replace(MANIFEST)
+
+
+def protect_key(data, encrypt):
+    class Blob(ctypes.Structure):
+        _fields_ = [("size", ctypes.c_uint32), ("data", ctypes.c_void_p)]
+
+    buffer = ctypes.create_string_buffer(data)
+    source = Blob(len(data), ctypes.addressof(buffer))
+    result = Blob()
+    crypto = ctypes.WinDLL("Crypt32", use_last_error=True)
+    operation = crypto.CryptProtectData if encrypt else crypto.CryptUnprotectData
+    # CRYPTPROTECT_UI_FORBIDDEN; keys are scoped to the current Windows user.
+    if not operation(ctypes.byref(source), None, None, None, None, 1, ctypes.byref(result)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        return ctypes.string_at(result.data, result.size)
+    finally:
+        ctypes.windll.kernel32.LocalFree(ctypes.c_void_p(result.data))
+
+
+def read_key():
+    if os.name == "nt" and SAVED_KEY.is_file():
+        return protect_key(SAVED_KEY.read_bytes(), encrypt=False).decode("ascii")
+    return DEFAULT_TOKEN
+
+
+def save_key(key):
+    if os.name != "nt":
+        return
+    if not key:
+        SAVED_KEY.unlink(missing_ok=True)
+        return
+    APP_DATA.mkdir(parents=True, exist_ok=True)
+    temp = SAVED_KEY.with_suffix(".tmp")
+    temp.write_bytes(protect_key(key.encode("ascii"), encrypt=True))
+    temp.replace(SAVED_KEY)
 
 
 def fingerprint(path):
@@ -165,35 +204,45 @@ def deliver(batch, job, token, stop):
 def run(batch, token, events, stop):
     try:
         check_stop(stop)
-        with request(batch["server"], token, "/v1/health"):
-            pass
+        with request(batch["server"], token, "/v1/health") as response:
+            confirms_results = json.load(response).get("result_ack", False)
         errors = 0
         for index, job in enumerate(batch["jobs"], 1):
             if stop.is_set():
                 break
-            if job.get("done"):
-                continue
-            events.put(("log", f'{index}/{len(batch["jobs"])} — {job["relative"]}'))
-            try:
-                deliver(batch, job, token, stop)
-                job["done"] = True
-            except StopRequested:
-                break
-            except urllib.error.HTTPError as error:
-                errors += 1
-                events.put(("log", f"  Сервер вернул ошибку HTTP {error.code}"))
-                if error.code == 401:
+            if not job.get("done"):
+                events.put(("log", f'{index}/{len(batch["jobs"])} — {job["relative"]}'))
+                try:
+                    deliver(batch, job, token, stop)
+                    job["done"] = True
+                except StopRequested:
                     break
-            except (urllib.error.URLError, TimeoutError) as error:
-                if not stop.is_set():
-                    events.put(("log", f"Связь с сервером прервана: {error}"))
-                break
-            except Exception as error:
-                errors += 1
-                events.put(("log", f"  Ошибка: {error}"))
-            save(batch)
+                except urllib.error.HTTPError as error:
+                    errors += 1
+                    events.put(("log", f"  Сервер вернул ошибку HTTP {error.code}"))
+                    if error.code == 401:
+                        break
+                except (urllib.error.URLError, TimeoutError) as error:
+                    if not stop.is_set():
+                        events.put(("log", f"Связь с сервером прервана: {error}"))
+                    break
+                except Exception as error:
+                    errors += 1
+                    events.put(("log", f"  Ошибка: {error}"))
+                save(batch)
+            if confirms_results and job.get("done") and not job.get("confirmed") and not stop.is_set():
+                try:
+                    with request(batch["server"], token, f'/v1/jobs/{job["id"]}/result', "DELETE"):
+                        pass
+                    job["confirmed"] = True
+                    save(batch)
+                except (OSError, urllib.error.URLError) as error:
+                    events.put(("log", f"  Видео сохранено. Сервер не подтвердил очистку копии: {error}"))
         done = sum(bool(job.get("done")) for job in batch["jobs"])
-        if done == len(batch["jobs"]):
+        pending_cleanup = confirms_results and any(
+            job.get("done") and not job.get("confirmed") for job in batch["jobs"]
+        )
+        if done == len(batch["jobs"]) and not pending_cleanup:
             MANIFEST.unlink(missing_ok=True)
         elif stop.is_set():
             events.put(("log", "Пакет остановлен. Нажмите «Возобновить пакет», чтобы продолжить."))
@@ -235,7 +284,12 @@ def main():
     stop = threading.Event()
     pending = json.loads(MANIFEST.read_text(encoding="utf-8")) if MANIFEST.exists() else {}
     address = tk.StringVar(value=pending.get("server", DEFAULT_SERVER))
-    token = tk.StringVar()
+    try:
+        initial_key = read_key()
+    except (OSError, ValueError):
+        initial_key = DEFAULT_TOKEN
+        events.put(("log", "Не удалось прочитать сохранённый ключ Windows."))
+    token = tk.StringVar(value=initial_key)
     source = tk.StringVar(value=pending.get("source", ""))
     destination = tk.StringVar(value=pending.get("destination", ""))
     mode = tk.StringVar(value=pending.get("mode", "save"))
@@ -265,11 +319,24 @@ def main():
     log = tk.Text(frame, state="disabled", wrap="word", height=12)
     log.grid(row=6, column=0, columnspan=3, sticky="nsew", pady=(10, 0))
 
+    def remember_key():
+        try:
+            save_key(token.get().strip())
+        except (OSError, ValueError):
+            events.put(("log", "Не удалось сохранить ключ для текущего пользователя Windows."))
+
+    def close():
+        remember_key()
+        root.destroy()
+
+    root.protocol("WM_DELETE_WINDOW", close)
+
     def start(resume=False):
         try:
             secret = token.get().strip()
             if not secret or not secret.isascii():
                 raise ValueError("Введите ключ доступа к серверу")
+            remember_key()
             if resume:
                 batch = json.loads(MANIFEST.read_text(encoding="utf-8"))
                 if "direct_output" not in batch and not any(
@@ -365,6 +432,7 @@ def main():
             elif kind == "update":
                 if message:
                     try:
+                        remember_key()
                         subprocess.Popen([sys.executable, str(updater.launcher()), "client"])
                         root.destroy()
                         return

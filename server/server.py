@@ -2,14 +2,17 @@ import argparse
 import hashlib
 import hmac
 import json
+import logging
 import os
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -26,17 +29,12 @@ def write_json(path, data):
     temp.replace(path)
 
 
-def processing_error(job, error):
+def processing_error(log, error):
     if isinstance(error, subprocess.CalledProcessError):
         if error.stderr:
             return error.stderr.decode("utf-8", errors="replace").strip()[-1800:] or str(error)
-        log_path = job / "processor.log"
-        try:
-            with log_path.open("rb") as log:
-                log.seek(max(0, log_path.stat().st_size - 8192))
-                lines = log.read().decode("utf-8", errors="replace").splitlines()
-        except OSError:
-            return str(error)
+        log.seek(max(0, log.seek(0, os.SEEK_END) - 8192))
+        lines = log.read().decode("utf-8", errors="replace").splitlines()
         for index, line in enumerate(lines):
             if line.lstrip().startswith("[ERROR]"):
                 details = [line.strip()]
@@ -47,47 +45,101 @@ def processing_error(job, error):
                 return "\n".join(details)[-1800:]
     if isinstance(error, subprocess.TimeoutExpired):
         return "Превышено время ожидания обработки или проверки видео."
-    return str(error)
+    return str(error)[-1800:]
+
+
+def remove_path(path):
+    if path.is_symlink() or path.is_file():
+        path.unlink(missing_ok=True)
+    elif path.is_dir():
+        shutil.rmtree(path)
+
+
+def cleanup(job, status):
+    for name in ("input", "upload.part", "processor.log", "uniqualizer_v4_report.csv"):
+        remove_path(job / name)
+    if status in {"failed", "delivered"}:
+        remove_path(job / "clips")
+    if status == "delivered":
+        (job / "state.json").unlink(missing_ok=True)
+        job.rmdir()
 
 
 def process(job, encoder):
-    state = job / "state.json"
-    write_json(state, {"status": "processing"})
-    try:
-        clips = job / "clips"
-        if clips.exists():
-            shutil.rmtree(clips)
-        with (job / "processor.log").open("wb") as log:
+    clips = job / "clips"
+    with tempfile.TemporaryFile(mode="w+b") as log:
+        try:
+            remove_path(clips)
             subprocess.run(
                 [sys.executable, "-X", "utf8", str(PROCESSOR), "--input", "input", "--keep-source",
                  "--encoder", encoder, "--no-report"],
                 cwd=job, stdout=log, stderr=subprocess.STDOUT, check=True, timeout=14400,
             )
-        output, = clips.glob("*.mp4")
-        probe = subprocess.check_output(
-            ["ffprobe", "-v", "error", "-select_streams", "v:0",
-             "-show_entries", "stream=codec_type", "-of", "csv=p=0", str(output)],
-            timeout=60, stderr=subprocess.PIPE,
-        )
-        if probe.strip() != b"video":
-            raise ValueError("No video stream")
-        with output.open("rb") as stream:
-            digest = hashlib.file_digest(stream, "sha256").hexdigest()
-        write_json(state, {"status": "ready", "name": output.name,
-                           "size": output.stat().st_size, "sha256": digest})
-    except Exception as error:
-        print(f"{job.name}: {error}", flush=True)
-        write_json(state, {"status": "failed",
-                           "error": f"{processing_error(job, error)}\nЗадача: {job.name}"})
+            output, = clips.glob("*.mp4")
+            probe = subprocess.check_output(
+                ["ffprobe", "-v", "error", "-select_streams", "v:0",
+                 "-show_entries", "stream=codec_type", "-of", "csv=p=0", str(output)],
+                timeout=60, stderr=subprocess.PIPE,
+            )
+            if probe.strip() != b"video":
+                raise ValueError("В готовом MP4 нет видеодорожки")
+            with output.open("rb") as stream:
+                digest = hashlib.file_digest(stream, "sha256").hexdigest()
+            return {"status": "ready", "name": output.name,
+                    "size": output.stat().st_size, "sha256": digest}
+        except Exception as error:
+            detail = processing_error(log, error)
+            logging.error("Job %s: %s", job.name, " ".join(detail.split())[-400:])
+            return {"status": "failed", "error": f"{detail}\nЗадача: {job.name}"}
 
 
-def worker(root, wake, encoder):
+def read_state(job):
+    try:
+        return json.loads((job / "state.json").read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+
+
+def startup_cleanup(root):
+    # Only clean directories created by the upload API, before accepting requests.
+    for job in root.iterdir():
+        if not re.fullmatch(r"[0-9a-f]{32}", job.name) or job.is_symlink() or job.is_junction() or not job.is_dir():
+            continue
+        try:
+            status = read_state(job).get("status")
+            if status is None:
+                shutil.rmtree(job)
+            elif status in {"ready", "failed", "delivered"}:
+                cleanup(job, status)
+        except (OSError, ValueError) as error:
+            logging.error("Cleanup %s: %s", job.name, error)
+
+
+def worker(server, encoder):
+    next_cleanup = time.monotonic() + 60
     while True:
-        wake.wait(2)
-        wake.clear()
-        for state in sorted(root.glob("*/state.json"), key=lambda p: p.stat().st_mtime):
-            if json.loads(state.read_text(encoding="utf-8"))["status"] in {"queued", "processing"}:
-                process(state.parent, encoder)
+        server.wake.wait(2)
+        server.wake.clear()
+        with server.upload_lock:
+            states = sorted(server.root.glob("*/state.json"), key=lambda path: path.stat().st_mtime)
+        sweep = time.monotonic() >= next_cleanup
+        if sweep:
+            next_cleanup = time.monotonic() + 60
+        for state in states:
+            try:
+                with server.upload_lock:
+                    status = read_state(state.parent).get("status")
+                    if status == "delivered" or (sweep and status in {"ready", "failed"}):
+                        cleanup(state.parent, status)
+                    if status not in {"queued", "processing"}:
+                        continue
+                    write_json(state, {"status": "processing"})
+                result = process(state.parent, encoder)
+                with server.upload_lock:
+                    write_json(state, result)
+                    cleanup(state.parent, result["status"])
+            except (OSError, ValueError) as error:
+                logging.error("Job %s: %s", state.parent.name, error)
 
 
 def auto_update(server):
@@ -99,7 +151,7 @@ def auto_update(server):
                 while True:
                     with server.upload_lock:
                         busy = server.uploading or any(
-                            json.loads(path.read_text(encoding="utf-8"))["status"] in {"queued", "processing"}
+                            read_state(path.parent).get("status") in {"queued", "processing"}
                             for path in server.root.glob("*/state.json")
                         )
                         if not busy:
@@ -110,12 +162,15 @@ def auto_update(server):
                 server.shutdown()
                 return
         except Exception as error:
-            print(f"Update check failed: {error}", flush=True)
+            logging.error("Update check failed: %s", error)
         time.sleep(6 * 60 * 60)
 
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.0"
+
+    def log_message(self, format, *args):
+        pass
 
     def reply(self, code, data):
         raw = json.dumps(data).encode()
@@ -137,16 +192,16 @@ class Handler(BaseHTTPRequestHandler):
         if not self.authorize():
             return
         if self.path == "/v1/health":
-            self.reply(200, {"version": 1})
+            self.reply(200, {"version": 1, "result_ack": True})
             return
         route = re.fullmatch(r"/v1/jobs/([0-9a-f]{32})(/result)?", self.path)
         if not route:
             self.reply(404, {})
             return
         job = self.server.root / route[1]
-        try:
-            data = json.loads((job / "state.json").read_text(encoding="utf-8"))
-        except FileNotFoundError:
+        with self.server.upload_lock:
+            data = read_state(job)
+        if not data or data["status"] == "delivered":
             self.reply(404, {})
             return
         if not route[2]:
@@ -154,12 +209,35 @@ class Handler(BaseHTTPRequestHandler):
         elif data["status"] != "ready":
             self.reply(409, data)
         else:
-            with (job / "clips" / data["name"]).open("rb") as stream:
+            try:
+                stream = (job / "clips" / data["name"]).open("rb")
+            except FileNotFoundError:
+                self.reply(404, {})
+                return
+            with stream:
                 self.send_response(200)
                 self.send_header("Content-Type", "video/mp4")
                 self.send_header("Content-Length", str(data["size"]))
                 self.end_headers()
                 shutil.copyfileobj(stream, self.wfile, CHUNK)
+
+    def do_DELETE(self):
+        if not self.authorize():
+            return
+        route = re.fullmatch(r"/v1/jobs/([0-9a-f]{32})/result", self.path)
+        if not route:
+            self.reply(404, {})
+            return
+        job = self.server.root / route[1]
+        with self.server.upload_lock:
+            status = read_state(job).get("status")
+            if status == "ready":
+                write_json(job / "state.json", {"status": "delivered"})
+                self.server.wake.set()
+        if status not in {None, "ready", "delivered"}:
+            self.reply(409, {})
+            return
+        self.reply(200, {"confirmed": True})
 
     def do_PUT(self):
         if not self.authorize():
@@ -207,8 +285,10 @@ class Handler(BaseHTTPRequestHandler):
             write_json(job / "state.json", {"status": "queued"})
             self.server.wake.set()
         except OSError as error:
-            print(f"{job.name}: {error}", flush=True)
-            temp.unlink(missing_ok=True)
+            logging.error("Upload %s: %s", job.name, error)
+            with self.server.upload_lock:
+                if not read_state(job):
+                    remove_path(job)
             try:
                 self.reply(500, {"error": "Не удалось сохранить загрузку"})
             except OSError:
@@ -220,6 +300,13 @@ class Handler(BaseHTTPRequestHandler):
         self.reply(201, {"id": route[1]})
 
 
+class Server(ThreadingHTTPServer):
+    def handle_error(self, request, client_address):
+        error = sys.exception()
+        if not isinstance(error, (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)):
+            logging.error("Connection %s: %s", client_address[0], error)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--host", default="127.0.0.1")
@@ -229,9 +316,11 @@ def main():
     parser.add_argument("--encoder", choices=["h264_nvenc", "libx264"], default="h264_nvenc")
     parser.add_argument("--startup-log", type=Path)
     args = parser.parse_args()
+    handlers = None
     if args.startup_log:
-        log = args.startup_log.open("w", encoding="utf-8", buffering=1)
-        sys.stdout = sys.stderr = log
+        args.startup_log.write_text("", encoding="utf-8")
+        handlers = [RotatingFileHandler(args.startup_log, maxBytes=128 * 1024, backupCount=1, encoding="utf-8")]
+    logging.basicConfig(level=logging.ERROR, format="%(asctime)s %(message)s", handlers=handlers)
     token = os.environ.get("UNIQUALIZER_TOKEN")
     if not token or not token.isascii():
         parser.error("Set UNIQUALIZER_TOKEN to a shared ASCII token")
@@ -239,7 +328,8 @@ def main():
         parser.error("ffmpeg and ffprobe must be on PATH")
     root = args.data.resolve()
     root.mkdir(parents=True, exist_ok=True)
-    with ThreadingHTTPServer((args.host, args.port), Handler) as server:
+    with Server((args.host, args.port), Handler) as server:
+        startup_cleanup(root)
         server.root = root
         server.token = token
         server.max_bytes = args.max_mib * 1024 * 1024
@@ -248,7 +338,7 @@ def main():
         server.accepting_uploads = True
         server.restart_for_update = False
         server.wake = threading.Event()
-        threading.Thread(target=worker, args=(root, server.wake, args.encoder), daemon=True).start()
+        threading.Thread(target=worker, args=(server, args.encoder), daemon=True).start()
         if os.environ.get("LAN_UNIQUALIZER_LAUNCHER"):
             threading.Thread(target=auto_update, args=(server,), daemon=True).start()
         print(f"Listening on http://{args.host}:{args.port}", flush=True)
