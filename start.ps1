@@ -169,7 +169,7 @@ try {
 
     if ($Mode -eq 'Client') {
         if ($CheckOnly) { exit 0 }
-        & $python (Join-Path $PSScriptRoot 'client\client.py')
+        & $python (Join-Path $PSScriptRoot 'updater.py') client
         exit $LASTEXITCODE
     }
 
@@ -186,13 +186,15 @@ try {
 
     $settings = $SettingsDirectory
     $tokenFile = Join-Path $settings 'token.txt'
+    $serverData = Join-Path $PSScriptRoot 'server\data'
+    $launcher = Join-Path $PSScriptRoot 'updater.py'
     if ($InstallStartup) {
         Install-ServerStartup $tokenFile
         exit 0
     }
     if ($RunAtStartup) {
         $env:UNIQUALIZER_TOKEN = (Get-Content -LiteralPath $tokenFile -Raw).Trim()
-        & $python -u (Join-Path $PSScriptRoot 'server\server.py') --host 0.0.0.0 --encoder $encoder `
+        & $python -u $launcher server --host 0.0.0.0 --encoder $encoder --data $serverData `
             --startup-log (Join-Path $settings 'server-startup.log')
         exit $LASTEXITCODE
     }
@@ -217,7 +219,7 @@ try {
     }
     Write-Host "Client access key: $env:UNIQUALIZER_TOKEN"
     Write-Host 'Use http://<server-LAN-IP>:8765 on each client.'
-    & $python (Join-Path $PSScriptRoot 'server\server.py') --host 0.0.0.0 --encoder $encoder
+    & $python $launcher server --host 0.0.0.0 --encoder $encoder --data $serverData
     exit $LASTEXITCODE
 } catch {
     if ($RunAtStartup) {

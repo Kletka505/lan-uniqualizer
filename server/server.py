@@ -8,8 +8,12 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import updater
 
 CHUNK = 1024 * 1024
 EXTENSIONS = {".mp4", ".mov", ".avi", ".mkv", ".wmv", ".flv", ".webm", ".m4v", ".3gp"}
@@ -59,6 +63,30 @@ def worker(root, wake, encoder):
         for state in sorted(root.glob("*/state.json"), key=lambda p: p.stat().st_mtime):
             if json.loads(state.read_text(encoding="utf-8"))["status"] in {"queued", "processing"}:
                 process(state.parent, encoder)
+
+
+def auto_update(server):
+    while True:
+        try:
+            release = updater.check("server")
+            if release:
+                print(f"Update {release.name} downloaded. Waiting for the queue to finish.", flush=True)
+                while True:
+                    with server.upload_lock:
+                        busy = server.uploading or any(
+                            json.loads(path.read_text(encoding="utf-8"))["status"] in {"queued", "processing"}
+                            for path in server.root.glob("*/state.json")
+                        )
+                        if not busy:
+                            server.accepting_uploads = False
+                            server.restart_for_update = True
+                            break
+                    time.sleep(10)
+                server.shutdown()
+                return
+        except Exception as error:
+            print(f"Update check failed: {error}", flush=True)
+        time.sleep(6 * 60 * 60)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -128,6 +156,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         job = self.server.root / route[1]
         with self.server.upload_lock:
+            if not self.server.accepting_uploads:
+                self.reply(503, {"error": "Сервер перезапускается для обновления"})
+                return
             if route[1] in self.server.uploading:
                 self.reply(409, {"error": "Загрузка уже идёт"})
                 return
@@ -186,11 +217,16 @@ def main():
         server.max_bytes = args.max_mib * 1024 * 1024
         server.upload_lock = threading.Lock()
         server.uploading = set()
+        server.accepting_uploads = True
+        server.restart_for_update = False
         server.wake = threading.Event()
         threading.Thread(target=worker, args=(root, server.wake, args.encoder), daemon=True).start()
+        if os.environ.get("LAN_UNIQUALIZER_LAUNCHER"):
+            threading.Thread(target=auto_update, args=(server,), daemon=True).start()
         print(f"Listening on http://{args.host}:{args.port}", flush=True)
         server.serve_forever()
+        return updater.RESTART if server.restart_for_update else 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

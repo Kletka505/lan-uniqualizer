@@ -3,6 +3,8 @@ import json
 import os
 import queue
 import re
+import subprocess
+import sys
 import threading
 import time
 import tkinter as tk
@@ -12,6 +14,9 @@ import uuid
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 from urllib.parse import urlsplit
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import updater
 
 CHUNK = 1024 * 1024
 DEFAULT_SERVER = "http://192.168.3.108:8765"
@@ -185,7 +190,7 @@ def scan(source):
 
 def main():
     root = tk.Tk()
-    root.title("LAN Uniqualizer")
+    root.title(f"LAN Uniqualizer {'.'.join(map(str, updater.current(updater.ROOT)))}")
     root.minsize(680, 440)
     frame = ttk.Frame(root, padding=16)
     frame.pack(fill="both", expand=True)
@@ -268,6 +273,7 @@ def main():
             events.put(("log", f'Пакет: {batch["source"]} → {batch["server"]}'))
             begin.state(["disabled"])
             resume_button.state(["disabled"])
+            update_button.state(["disabled"])
             threading.Thread(target=run, args=(batch, secret, events), daemon=True).start()
         except Exception as error:
             messagebox.showerror("Не удалось запустить пакет", str(error))
@@ -281,12 +287,43 @@ def main():
     if not pending:
         resume_button.state(["disabled"])
 
+    def check_updates():
+        begin.state(["disabled"])
+        resume_button.state(["disabled"])
+        update_button.state(["disabled"])
+        events.put(("log", "Проверяю обновления на GitHub…"))
+
+        def fetch_update():
+            try:
+                path = updater.check("client")
+                events.put(("update", path.name if path else ""))
+            except Exception as error:
+                events.put(("log", f"Не удалось обновить клиент: {error}"))
+                events.put(("finish", ""))
+
+        threading.Thread(target=fetch_update, daemon=True).start()
+
+    update_button = ttk.Button(actions, text="Обновить", command=check_updates)
+    update_button.pack(side="left")
+
     def refresh():
         while not events.empty():
             kind, message = events.get_nowait()
             if kind == "finish":
                 begin.state(["!disabled"])
                 resume_button.state(["!disabled"] if MANIFEST.exists() else ["disabled"])
+                update_button.state(["!disabled"])
+            elif kind == "update":
+                if message:
+                    try:
+                        subprocess.Popen([sys.executable, str(updater.launcher()), "client"])
+                        root.destroy()
+                        return
+                    except OSError as error:
+                        messagebox.showerror("Не удалось перезапустить клиент", str(error))
+                else:
+                    messagebox.showinfo("Обновление клиента", "Установлена последняя версия.")
+                events.put(("finish", ""))
             else:
                 log.configure(state="normal")
                 log.insert("end", message + "\n")
