@@ -22,10 +22,13 @@ import updater
 CHUNK = 1024 * 1024
 DEFAULT_SERVER = "http://192.168.3.108:8765"
 DEFAULT_TOKEN = "12345678"
+MAX_WORKERS = 8
+PARALLELISM_OPTIONS = ("Авто", *(str(count) for count in range(1, MAX_WORKERS + 1)))
 EXTENSIONS = {".mp4", ".mov", ".avi", ".mkv", ".wmv", ".flv", ".webm", ".m4v", ".3gp"}
 APP_DATA = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "LAN Uniqualizer"
 MANIFEST = APP_DATA / "batch.json"
 SAVED_KEY = APP_DATA / "access-key.dpapi"
+SAVED_PARALLELISM = APP_DATA / "parallelism.txt"
 HTTP = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
@@ -88,6 +91,14 @@ def save_key(key):
     temp = SAVED_KEY.with_suffix(".tmp")
     temp.write_bytes(protect_key(key.encode("ascii"), encrypt=True))
     temp.replace(SAVED_KEY)
+
+
+def read_parallelism():
+    try:
+        saved = SAVED_PARALLELISM.read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeError):
+        saved = ""
+    return saved if saved in PARALLELISM_OPTIONS else PARALLELISM_OPTIONS[0]
 
 
 def put_clipboard(widget, text):
@@ -269,7 +280,7 @@ def deliver(batch, job, token, stop, manifest_lock):
         source.unlink()
 
 
-def run(batch, token, events, stop):
+def run(batch, token, events, stop, requested_workers=None):
     try:
         check_stop(stop)
         with request(batch["server"], token, "/v1/health") as response:
@@ -280,7 +291,10 @@ def run(batch, token, events, stop):
             events.put(("log", f"Версия сервера: {server_version}"))
         else:
             events.put(("log", "Сервер не сообщает версию. Проверьте, что запущен обновлённый экземпляр."))
-        workers = min(len(batch["jobs"]), max(1, min(8, int(health.get("workers", 1)))))
+        server_workers = max(1, min(MAX_WORKERS, int(health.get("workers", 1))))
+        workers = min(len(batch["jobs"]), server_workers, requested_workers or server_workers)
+        if requested_workers and requested_workers > server_workers:
+            events.put(("log", f"Выбрано задач: {requested_workers}. Лимит сервера: {server_workers}."))
         if health.get("encoder"):
             events.put(("log", f"Кодировщик: {health['encoder']}. Параллельных задач: {workers}."))
         if health.get("encoder_diagnostic"):
@@ -388,7 +402,7 @@ def main():
     frame = ttk.Frame(root, padding=16)
     frame.pack(fill="both", expand=True)
     frame.columnconfigure(1, weight=1)
-    frame.rowconfigure(6, weight=1)
+    frame.rowconfigure(7, weight=1)
     events = queue.Queue()
     stop = threading.Event()
     pending = json.loads(MANIFEST.read_text(encoding="utf-8")) if MANIFEST.exists() else {}
@@ -402,6 +416,7 @@ def main():
     source = tk.StringVar(value=pending.get("source", ""))
     destination = tk.StringVar(value=pending.get("destination", ""))
     mode = tk.StringVar(value=pending.get("mode", "save"))
+    parallelism = tk.StringVar(value=read_parallelism())
 
     def choose(field):
         selected = filedialog.askdirectory()
@@ -425,8 +440,21 @@ def main():
     modes.grid(row=4, column=0, columnspan=3, sticky="w", pady=8)
     ttk.Radiobutton(modes, text="Сохранить исходники", variable=mode, value="save").pack(side="left")
     ttk.Radiobutton(modes, text="Заменить исходники", variable=mode, value="replace").pack(side="left")
+    ttk.Label(frame, text="Параллельных задач").grid(row=5, column=0, sticky="w", pady=(0, 8))
+    parallelism_box = ttk.Combobox(frame, textvariable=parallelism, values=PARALLELISM_OPTIONS,
+                                   state="readonly", width=8)
+    parallelism_box.grid(row=5, column=1, sticky="w", padx=8, pady=(0, 8))
+
+    def remember_parallelism(_event):
+        try:
+            APP_DATA.mkdir(parents=True, exist_ok=True)
+            SAVED_PARALLELISM.write_text(parallelism.get(), encoding="utf-8")
+        except OSError:
+            events.put(("log", "Не удалось сохранить число параллельных задач."))
+
+    parallelism_box.bind("<<ComboboxSelected>>", remember_parallelism)
     log = tk.Text(frame, state="disabled", wrap="word", height=12, exportselection=False)
-    log.grid(row=6, column=0, columnspan=3, sticky="nsew", pady=(10, 0))
+    log.grid(row=7, column=0, columnspan=3, sticky="nsew", pady=(10, 0))
     bind_clipboard(log, readonly=True)
 
     def remember_key():
@@ -489,14 +517,17 @@ def main():
             begin.state(["disabled"])
             resume_button.state(["disabled"])
             update_button.state(["disabled"])
+            parallelism_box.state(["disabled"])
             stop.clear()
             stop_button.state(["!disabled"])
-            threading.Thread(target=run, args=(batch, secret, events, stop), daemon=True).start()
+            selected = parallelism.get()
+            requested = None if selected == PARALLELISM_OPTIONS[0] else int(selected)
+            threading.Thread(target=run, args=(batch, secret, events, stop, requested), daemon=True).start()
         except Exception as error:
             messagebox.showerror("Не удалось запустить пакет", str(error))
 
     actions = ttk.Frame(frame)
-    actions.grid(row=5, column=0, columnspan=3, sticky="w")
+    actions.grid(row=6, column=0, columnspan=3, sticky="w")
     begin = ttk.Button(actions, text="Начать", command=start)
     begin.pack(side="left")
     resume_button = ttk.Button(actions, text="Возобновить пакет", command=lambda: start(True))
@@ -555,6 +586,7 @@ def main():
                 resume_button.state(["!disabled"] if MANIFEST.exists() else ["disabled"])
                 update_button.state(["!disabled"])
                 stop_button.state(["disabled"])
+                parallelism_box.state(["!disabled"])
             elif kind == "startup_update":
                 checking_updates = False
                 if message:
