@@ -6,11 +6,12 @@ param(
     [switch]$InstallStartup,
     [switch]$RunAtStartup,
     [switch]$StartupWorker,
-    [string]$InstallationRoot = $PSScriptRoot,
+    [string]$InstallationRoot,
     [string]$SettingsDirectory = (Join-Path $env:LOCALAPPDATA 'LAN Uniqualizer Server')
 )
 
 $ErrorActionPreference = 'Stop'
+if (-not $InstallationRoot) { $InstallationRoot = $PSScriptRoot }
 
 function Update-Path {
     $env:Path = @(
