@@ -21,6 +21,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import updater
 
 CHUNK = 1024 * 1024
+MAX_WORKERS = 8
 EXTENSIONS = {".mp4", ".mov", ".avi", ".mkv", ".wmv", ".flv", ".webm", ".m4v", ".3gp"}
 PROCESSOR = Path(__file__).with_name("uniqualizer-4.py").resolve()
 
@@ -64,10 +65,10 @@ def lock_data(root):
         yield
 
 
-def probe_nvenc(sessions=1):
+def probe_nvenc(sessions=1, resolution="640x360"):
     command = [
         "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-f", "lavfi",
-        "-i", "color=s=640x360:r=30:d=0.2,format=yuv420p",
+        "-i", f"color=s={resolution}:r=30:d=0.2,format=yuv420p",
     ]
     for _ in range(sessions):
         command += ["-map", "0:v:0", "-c:v", "h264_nvenc", "-preset", "p5", "-f", "null", "-"]
@@ -93,6 +94,44 @@ def encoder_settings(requested, workers):
         except (OSError, subprocess.TimeoutExpired):
             pass
     return encoder, workers if workers is not None else 1, diagnostic
+
+
+def parallelism_status(server):
+    return {
+        "workers": server.workers,
+        "worker_cap": server.nvenc_limit or server.worker_cap,
+        "tuning_workers": server.tuning_workers,
+        "parallelism_note": server.parallelism_note,
+    }
+
+
+def tune_nvenc(server, requested):
+    with server.processing_done:
+        server.processing_done.wait_for(lambda: not server.processing)
+        low = server.verified_workers
+    high = requested
+    reason = ""
+    try:
+        if error := probe_nvenc(requested, resolution="1080x1920"):
+            reason = error
+            high = requested - 1
+            while low < high:
+                trial = (low + high + 1) // 2
+                if probe_nvenc(trial, resolution="1080x1920"):
+                    high = trial - 1
+                else:
+                    low = trial
+        else:
+            low = requested
+    except (OSError, subprocess.TimeoutExpired) as error:
+        reason = str(error)
+    with server.upload_lock:
+        server.workers = server.verified_workers = low
+        if reason:
+            server.nvenc_limit = low
+            server.parallelism_note = f"NVENC подтвердил {low} параллельных задач. {reason}"
+        server.tuning_workers = None
+        server.wake.set()
 
 
 def processing_error(log, error):
@@ -206,6 +245,8 @@ def worker(server, encoder):
                         cleanup(state.parent, status)
                     if status not in {"queued", "processing"}:
                         continue
+                    if server.tuning_workers is not None or len(server.processing) >= server.workers:
+                        continue
                     write_json(state, {"status": "processing"})
                     server.processing.add(state.parent.name)
                 try:
@@ -214,8 +255,10 @@ def worker(server, encoder):
                         write_json(state, result)
                         cleanup(state.parent, result["status"])
                 finally:
-                    with server.upload_lock:
+                    with server.processing_done:
                         server.processing.remove(state.parent.name)
+                        server.processing_done.notify_all()
+                        server.wake.set()
             except (OSError, ValueError) as error:
                 if not sharing_violation(error):
                     logging.error("Job %s: %s", state.parent.name, error)
@@ -231,7 +274,7 @@ def auto_update(server):
                 print(f"Update {release.name} downloaded. Waiting for the queue to finish.", flush=True)
                 while True:
                     with server.upload_lock:
-                        busy = server.uploading or server.downloads or server.processing or any(
+                        busy = server.uploading or server.downloads or server.processing or server.tuning_workers or any(
                             read_state(path.parent).get("status") in {"queued", "processing"}
                             for path in server.root.glob("*/state.json")
                         )
@@ -275,9 +318,12 @@ class Handler(BaseHTTPRequestHandler):
         if not self.authorize():
             return
         if self.path == "/v1/health":
+            with self.server.upload_lock:
+                parallelism = parallelism_status(self.server)
             self.reply(200, {"version": 1, "result_ack": True,
                              "server_version": ".".join(map(str, updater.current(updater.ROOT))),
-                             "encoder": self.server.encoder, "workers": self.server.workers,
+                             "encoder": self.server.encoder, "parallelism_control": True,
+                             **parallelism,
                              "encoder_diagnostic": self.server.encoder_diagnostic,
                              "updates_enabled": self.server.updates_enabled,
                              "update_checked": self.server.update_checked,
@@ -345,6 +391,9 @@ class Handler(BaseHTTPRequestHandler):
     def do_PUT(self):
         if not self.authorize():
             return
+        if self.path == "/v1/parallelism":
+            self.set_parallelism()
+            return
         route = re.fullmatch(r"/v1/jobs/([0-9a-f]{32})", self.path)
         if not route:
             self.reply(404, {})
@@ -402,6 +451,37 @@ class Handler(BaseHTTPRequestHandler):
                 self.server.uploading.remove(route[1])
         self.reply(201, {"id": route[1]})
 
+    def set_parallelism(self):
+        try:
+            size = int(self.headers.get("Content-Length", "0"))
+            if not 0 < size <= 128:
+                raise ValueError
+            self.connection.settimeout(15)
+            requested = json.loads(self.rfile.read(size))["workers"]
+            if type(requested) is not int or requested not in range(1, MAX_WORKERS + 1):
+                raise ValueError
+        except (ValueError, KeyError, TypeError, OSError):
+            self.reply(400, {"error": "Укажите от 1 до 8 параллельных задач"})
+            return
+        code = 200
+        with self.server.upload_lock:
+            target = min(requested, self.server.worker_cap, self.server.nvenc_limit or MAX_WORKERS)
+            if not self.server.accepting_uploads:
+                code, data = 503, {"error": "Сервер перезапускается для обновления"}
+            elif self.server.tuning_workers not in (None, target) and target > self.server.workers:
+                code, data = 409, {"error": "Сервер уже проверяет другой лимит NVENC"}
+            else:
+                if self.server.tuning_workers is None and target > self.server.workers:
+                    if target > self.server.verified_workers:
+                        self.server.tuning_workers = target
+                        self.server.parallelism_note = ""
+                        threading.Thread(target=tune_nvenc, args=(self.server, target), daemon=True).start()
+                    else:
+                        self.server.workers = target
+                        self.server.wake.set()
+                data = parallelism_status(self.server)
+        self.reply(code, data)
+
 
 class Server(ThreadingHTTPServer):
     def handle_error(self, request, client_address):
@@ -417,11 +497,12 @@ def main():
     parser.add_argument("--data", type=Path, default=PROCESSOR.parent / "data")
     parser.add_argument("--max-mib", type=int, default=4096)
     parser.add_argument("--encoder", choices=["auto", "h264_nvenc", "libx264"], default="auto")
-    parser.add_argument("--workers", type=int, choices=range(1, 9), default=os.environ.get("UNIQUALIZER_WORKERS"))
+    parser.add_argument("--workers", type=int, choices=range(1, MAX_WORKERS + 1),
+                        default=os.environ.get("UNIQUALIZER_WORKERS"))
     parser.add_argument("--startup-log", type=Path)
     parser.add_argument("--check-encoder", action="store_true")
     args = parser.parse_args()
-    if args.workers is not None and args.workers not in range(1, 9):
+    if args.workers is not None and args.workers not in range(1, MAX_WORKERS + 1):
         parser.error("UNIQUALIZER_WORKERS must be between 1 and 8")
     if not all(shutil.which(binary) for binary in ("ffmpeg", "ffprobe")):
         parser.error("ffmpeg and ffprobe must be on PATH")
@@ -450,11 +531,17 @@ def main():
         server.token = token
         server.max_bytes = args.max_mib * 1024 * 1024
         server.upload_lock = threading.Lock()
+        server.processing_done = threading.Condition(server.upload_lock)
         server.uploading = set()
         server.downloads = {}
         server.processing = set()
         server.encoder = encoder
         server.workers = workers
+        server.worker_cap = args.workers if args.workers is not None else MAX_WORKERS
+        server.verified_workers = workers if encoder == "h264_nvenc" else server.worker_cap
+        server.nvenc_limit = None
+        server.tuning_workers = None
+        server.parallelism_note = ""
         server.encoder_diagnostic = diagnostic
         server.updates_enabled = bool(os.environ.get("LAN_UNIQUALIZER_LAUNCHER"))
         server.update_checked = False
@@ -462,7 +549,7 @@ def main():
         server.accepting_uploads = True
         server.restart_for_update = False
         server.wake = threading.Event()
-        for _ in range(workers):
+        for _ in range(server.worker_cap):
             threading.Thread(target=worker, args=(server, encoder), daemon=True).start()
         if server.updates_enabled:
             threading.Thread(target=auto_update, args=(server,), daemon=True).start()

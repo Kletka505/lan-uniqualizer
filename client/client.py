@@ -177,6 +177,18 @@ def request(base, token, route, method="GET", body=None, headers=None):
     return HTTP.open(req, timeout=15)
 
 
+def http_error_detail(error):
+    detail = f"Сервер вернул ошибку HTTP {error.code}"
+    with error:
+        try:
+            body = json.loads(error.read(4096))
+            if isinstance(body, dict) and isinstance(body.get("error"), str):
+                return body["error"]
+        except (OSError, ValueError):
+            pass
+    return detail
+
+
 def matches(path, result):
     if not path.is_file() or path.is_symlink() or path.stat().st_size != result["size"]:
         return False
@@ -291,10 +303,28 @@ def run(batch, token, events, stop, requested_workers=None):
             events.put(("log", f"Версия сервера: {server_version}"))
         else:
             events.put(("log", "Сервер не сообщает версию. Проверьте, что запущен обновлённый экземпляр."))
-        server_workers = max(1, min(MAX_WORKERS, int(health.get("workers", 1))))
+        parallelism = health
+        if requested_workers and requested_workers > int(health.get("workers", 1)):
+            if health.get("parallelism_control"):
+                payload = json.dumps({"workers": requested_workers}).encode()
+                with request(batch["server"], token, "/v1/parallelism", "PUT", payload,
+                             {"Content-Type": "application/json"}) as response:
+                    parallelism = json.load(response)
+                if parallelism.get("tuning_workers"):
+                    events.put(("log", f"Сервер проверяет {requested_workers} параллельных задач NVENC."))
+                while parallelism.get("tuning_workers"):
+                    if stop.wait(0.75):
+                        raise StopRequested
+                    with request(batch["server"], token, "/v1/health") as response:
+                        parallelism = json.load(response)
+            else:
+                events.put(("log", "Для увеличения лимита из клиента обновите сервер до версии 0.2.9."))
+        server_workers = max(1, min(MAX_WORKERS, int(parallelism.get("workers", 1))))
         workers = min(len(batch["jobs"]), server_workers, requested_workers or server_workers)
         if requested_workers and requested_workers > server_workers:
             events.put(("log", f"Выбрано задач: {requested_workers}. Лимит сервера: {server_workers}."))
+            if parallelism.get("parallelism_note"):
+                events.put(("log", parallelism["parallelism_note"]))
         if health.get("encoder"):
             events.put(("log", f"Кодировщик: {health['encoder']}. Параллельных задач: {workers}."))
         if health.get("encoder_diagnostic"):
@@ -323,15 +353,7 @@ def run(batch, token, events, stop, requested_workers=None):
                         break
                     except urllib.error.HTTPError as error:
                         errors += 1
-                        detail = f"Сервер вернул ошибку HTTP {error.code}"
-                        with error:
-                            try:
-                                body = json.loads(error.read(4096))
-                                if isinstance(body, dict):
-                                    detail = body.get("error", detail)
-                            except (OSError, ValueError):
-                                pass
-                        events.put(("log", f"{label}\n  {detail}"))
+                        events.put(("log", f"{label}\n  {http_error_detail(error)}"))
                         if error.code == 401:
                             interrupted.set()
                             break
@@ -372,6 +394,8 @@ def run(batch, token, events, stop, requested_workers=None):
         events.put(("log", f"Готово: {done}/{len(batch['jobs'])}. Ошибок: {errors}."))
     except StopRequested:
         events.put(("log", "Пакет остановлен."))
+    except urllib.error.HTTPError as error:
+        events.put(("log", f"Ошибка: {http_error_detail(error)}"))
     except Exception as error:
         events.put(("log", f"Ошибка: {error}"))
     finally:
