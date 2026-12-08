@@ -26,6 +26,30 @@ def write_json(path, data):
     temp.replace(path)
 
 
+def processing_error(job, error):
+    if isinstance(error, subprocess.CalledProcessError):
+        if error.stderr:
+            return error.stderr.decode("utf-8", errors="replace").strip()[-1800:] or str(error)
+        log_path = job / "processor.log"
+        try:
+            with log_path.open("rb") as log:
+                log.seek(max(0, log_path.stat().st_size - 8192))
+                lines = log.read().decode("utf-8", errors="replace").splitlines()
+        except OSError:
+            return str(error)
+        for index, line in enumerate(lines):
+            if line.lstrip().startswith("[ERROR]"):
+                details = [line.strip()]
+                for next_line in lines[index + 1:]:
+                    if not next_line.strip() or next_line.startswith(("[Summary]", "[Failed files]")):
+                        break
+                    details.append(next_line.strip())
+                return "\n".join(details)[-1800:]
+    if isinstance(error, subprocess.TimeoutExpired):
+        return "Превышено время ожидания обработки или проверки видео."
+    return str(error)
+
+
 def process(job, encoder):
     state = job / "state.json"
     write_json(state, {"status": "processing"})
@@ -35,15 +59,15 @@ def process(job, encoder):
             shutil.rmtree(clips)
         with (job / "processor.log").open("wb") as log:
             subprocess.run(
-                [sys.executable, str(PROCESSOR), "--input", "input", "--keep-source",
-                 "--encoder", encoder],
+                [sys.executable, "-X", "utf8", str(PROCESSOR), "--input", "input", "--keep-source",
+                 "--encoder", encoder, "--no-report"],
                 cwd=job, stdout=log, stderr=subprocess.STDOUT, check=True, timeout=14400,
             )
         output, = clips.glob("*.mp4")
         probe = subprocess.check_output(
             ["ffprobe", "-v", "error", "-select_streams", "v:0",
              "-show_entries", "stream=codec_type", "-of", "csv=p=0", str(output)],
-            timeout=60,
+            timeout=60, stderr=subprocess.PIPE,
         )
         if probe.strip() != b"video":
             raise ValueError("No video stream")
@@ -53,7 +77,8 @@ def process(job, encoder):
                            "size": output.stat().st_size, "sha256": digest})
     except Exception as error:
         print(f"{job.name}: {error}", flush=True)
-        write_json(state, {"status": "failed", "error": "Проверьте processor.log на сервере"})
+        write_json(state, {"status": "failed",
+                           "error": f"{processing_error(job, error)}\nЗадача: {job.name}"})
 
 
 def worker(root, wake, encoder):
@@ -184,7 +209,10 @@ class Handler(BaseHTTPRequestHandler):
         except OSError as error:
             print(f"{job.name}: {error}", flush=True)
             temp.unlink(missing_ok=True)
-            self.reply(500, {"error": "Не удалось сохранить загрузку"})
+            try:
+                self.reply(500, {"error": "Не удалось сохранить загрузку"})
+            except OSError:
+                pass
             return
         finally:
             with self.server.upload_lock:

@@ -169,8 +169,14 @@ try {
 
     if ($Mode -eq 'Client') {
         if ($CheckOnly) { exit 0 }
-        & $python (Join-Path $PSScriptRoot 'updater.py') client
-        exit $LASTEXITCODE
+        $pythonWindowed = Join-Path (Split-Path -Parent $python) 'pythonw.exe'
+        $clientArguments = '"{0}" client' -f (Join-Path $PSScriptRoot 'updater.py')
+        if (Test-Path -LiteralPath $pythonWindowed -PathType Leaf) {
+            Start-Process -FilePath $pythonWindowed -ArgumentList $clientArguments
+        } else {
+            Start-Process -FilePath $python -ArgumentList $clientArguments -WindowStyle Hidden
+        }
+        exit 0
     }
 
     if (-not (Test-FFmpeg)) {

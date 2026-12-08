@@ -300,6 +300,7 @@ def parse_args():
     p.add_argument("--no-device-meta", action="store_true",
                     help="Do not inject device/location metadata")
     p.add_argument("--encoder", choices=["h264_nvenc", "libx264"], default="h264_nvenc")
+    p.add_argument("--no-report", action="store_true", help="Skip the optional CSV report")
     return p.parse_args()
 
 
@@ -933,7 +934,7 @@ def main():
         for vf in failed:
             print(f"  - {vf.name}")
 
-    if done:
+    if done and not args.no_report:
         print(f"\n{'=' * 70}")
         print("[Report] Generating metadata analysis...")
         report_path = Path("uniqualizer_v4_report.csv")

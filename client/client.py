@@ -6,7 +6,6 @@ import re
 import subprocess
 import sys
 import threading
-import time
 import tkinter as tk
 import urllib.error
 import urllib.request
@@ -24,6 +23,24 @@ EXTENSIONS = {".mp4", ".mov", ".avi", ".mkv", ".wmv", ".flv", ".webm", ".m4v", "
 APP_DATA = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "LAN Uniqualizer"
 MANIFEST = APP_DATA / "batch.json"
 HTTP = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+class StopRequested(Exception):
+    pass
+
+
+def check_stop(stop):
+    if stop.is_set():
+        raise StopRequested
+
+
+def upload_chunks(stream, stop):
+    while True:
+        check_stop(stop)
+        chunk = stream.read(CHUNK)
+        if not chunk:
+            return
+        yield chunk
 
 
 def save(batch):
@@ -44,7 +61,7 @@ def request(base, token, route, method="GET", body=None, headers=None):
     req = urllib.request.Request(base + route, data=body, method=method, headers={
         "Authorization": "Bearer " + token, **(headers or {}),
     })
-    return HTTP.open(req, timeout=120)
+    return HTTP.open(req, timeout=15)
 
 
 def matches(path, result):
@@ -70,7 +87,7 @@ def output_root(source, destination):
     return destination / name
 
 
-def deliver(batch, job, token):
+def deliver(batch, job, token, stop):
     source = Path(batch["source"]) / job["relative"]
     base = batch["server"]
     route = "/v1/jobs/" + job["id"]
@@ -83,16 +100,18 @@ def deliver(batch, job, token):
         if fingerprint(source) != job["fingerprint"]:
             raise ValueError("Исходник изменился после выбора папки")
         with source.open("rb") as stream:
-            with request(base, token, route, "PUT", stream, {
+            with request(base, token, route, "PUT", upload_chunks(stream, stop), {
                 "Content-Length": str(job["fingerprint"][2]),
                 "X-Video-Extension": source.suffix.lower(),
             }):
                 pass
         result = {"status": "queued"}
     while result["status"] in {"queued", "processing"}:
-        time.sleep(2)
+        if stop.wait(2):
+            raise StopRequested
         with request(base, token, route) as response:
             result = json.load(response)
+    check_stop(stop)
     if result["status"] == "failed":
         job["id"] = uuid.uuid4().hex
         raise ValueError(result["error"])
@@ -100,20 +119,24 @@ def deliver(batch, job, token):
     if not re.fullmatch(r"[a-zA-Z0-9_ -][a-zA-Z0-9_. -]*\.mp4", name, re.I):
         raise ValueError("Недопустимое имя файла от сервера")
     replacing = batch["mode"] == "replace"
-    directory = source.parent if replacing else (
-        output_root(Path(batch["source"]), Path(batch["destination"])) / Path(job["relative"]).parent
-    )
+    if replacing:
+        directory = source.parent
+    else:
+        directory = Path(batch["destination"])
+        if not batch.get("direct_output"):
+            directory = output_root(Path(batch["source"]), directory) / Path(job["relative"]).parent
     directory.mkdir(parents=True, exist_ok=True)
     destination = directory / name
     temp = directory / ("." + job["id"] + ".part")
     if not job.get("publishing") or not matches(destination, result):
-        if destination != source and (destination.exists() or destination.is_symlink()):
+        if (not replacing or destination != source) and (destination.exists() or destination.is_symlink()):
             raise FileExistsError(f"Имя уже занято: {destination.name}")
         try:
             with request(base, token, route + "/result") as response, temp.open("wb") as stream:
                 size = 0
                 digest = hashlib.sha256()
-                while chunk := response.read(CHUNK):
+                while chunk := response.read1(CHUNK):
+                    check_stop(stop)
                     size += len(chunk)
                     if size > result["size"]:
                         raise ValueError("Сервер отправил лишние данные")
@@ -127,6 +150,7 @@ def deliver(batch, job, token):
                 raise ValueError("Исходник изменился во время обработки")
             job["publishing"] = True
             save(batch)
+            check_stop(stop)
             publish(source, destination, temp)
         except Exception:
             temp.unlink(missing_ok=True)
@@ -134,28 +158,35 @@ def deliver(batch, job, token):
     if replacing and destination != source and source.exists():
         if fingerprint(source) != job["fingerprint"]:
             raise ValueError("Исходник изменился во время обработки")
+        check_stop(stop)
         source.unlink()
 
 
-def run(batch, token, events):
+def run(batch, token, events, stop):
     try:
+        check_stop(stop)
         with request(batch["server"], token, "/v1/health"):
             pass
         errors = 0
         for index, job in enumerate(batch["jobs"], 1):
+            if stop.is_set():
+                break
             if job.get("done"):
                 continue
             events.put(("log", f'{index}/{len(batch["jobs"])} — {job["relative"]}'))
             try:
-                deliver(batch, job, token)
+                deliver(batch, job, token, stop)
                 job["done"] = True
+            except StopRequested:
+                break
             except urllib.error.HTTPError as error:
                 errors += 1
                 events.put(("log", f"  Сервер вернул ошибку HTTP {error.code}"))
                 if error.code == 401:
                     break
             except (urllib.error.URLError, TimeoutError) as error:
-                events.put(("log", f"Связь с сервером прервана: {error}"))
+                if not stop.is_set():
+                    events.put(("log", f"Связь с сервером прервана: {error}"))
                 break
             except Exception as error:
                 errors += 1
@@ -164,7 +195,11 @@ def run(batch, token, events):
         done = sum(bool(job.get("done")) for job in batch["jobs"])
         if done == len(batch["jobs"]):
             MANIFEST.unlink(missing_ok=True)
+        elif stop.is_set():
+            events.put(("log", "Пакет остановлен. Нажмите «Возобновить пакет», чтобы продолжить."))
         events.put(("log", f"Готово: {done}/{len(batch['jobs'])}. Ошибок: {errors}."))
+    except StopRequested:
+        events.put(("log", "Пакет остановлен."))
     except Exception as error:
         events.put(("log", f"Ошибка: {error}"))
     finally:
@@ -197,6 +232,7 @@ def main():
     frame.columnconfigure(1, weight=1)
     frame.rowconfigure(6, weight=1)
     events = queue.Queue()
+    stop = threading.Event()
     pending = json.loads(MANIFEST.read_text(encoding="utf-8")) if MANIFEST.exists() else {}
     address = tk.StringVar(value=pending.get("server", DEFAULT_SERVER))
     token = tk.StringVar()
@@ -236,6 +272,11 @@ def main():
                 raise ValueError("Введите ключ доступа к серверу")
             if resume:
                 batch = json.loads(MANIFEST.read_text(encoding="utf-8"))
+                if "direct_output" not in batch and not any(
+                    job.get("done") or job.get("publishing") for job in batch["jobs"]
+                ):
+                    batch["direct_output"] = True
+                    save(batch)
             else:
                 if MANIFEST.exists() and not messagebox.askyesno(
                     "Новый пакет", "Отказаться от возобновления предыдущего пакета?",
@@ -255,9 +296,6 @@ def main():
                     if not destination.get() or not Path(destination.get()).is_dir():
                         raise ValueError("Выберите папку результатов")
                     dst = str(Path(destination.get()).resolve())
-                    output = output_root(src, Path(dst))
-                    if output == src or output.is_relative_to(src):
-                        raise ValueError("Выберите папку результатов вне папки с исходниками")
                 jobs = scan(src)
                 if not jobs:
                     raise ValueError("В папке нет поддерживаемых видео")
@@ -268,13 +306,15 @@ def main():
                 ):
                     return
                 batch = {"server": base, "source": str(src), "destination": dst,
-                         "mode": mode.get(), "jobs": jobs}
+                         "mode": mode.get(), "direct_output": True, "jobs": jobs}
                 save(batch)
             events.put(("log", f'Пакет: {batch["source"]} → {batch["server"]}'))
             begin.state(["disabled"])
             resume_button.state(["disabled"])
             update_button.state(["disabled"])
-            threading.Thread(target=run, args=(batch, secret, events), daemon=True).start()
+            stop.clear()
+            stop_button.state(["!disabled"])
+            threading.Thread(target=run, args=(batch, secret, events, stop), daemon=True).start()
         except Exception as error:
             messagebox.showerror("Не удалось запустить пакет", str(error))
 
@@ -286,6 +326,14 @@ def main():
     resume_button.pack(side="left", padx=8)
     if not pending:
         resume_button.state(["disabled"])
+
+    def stop_batch():
+        stop.set()
+        stop_button.state(["disabled"])
+        events.put(("log", "Останавливаю пакет…"))
+
+    stop_button = ttk.Button(actions, text="Стоп", command=stop_batch, state="disabled")
+    stop_button.pack(side="left", padx=(0, 8))
 
     def check_updates():
         begin.state(["disabled"])
@@ -313,6 +361,7 @@ def main():
                 begin.state(["!disabled"])
                 resume_button.state(["!disabled"] if MANIFEST.exists() else ["disabled"])
                 update_button.state(["!disabled"])
+                stop_button.state(["disabled"])
             elif kind == "update":
                 if message:
                     try:
@@ -336,4 +385,9 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    # A client updated from the original console launcher also detaches.
+    windowed = Path(sys.executable).with_name("pythonw.exe")
+    if os.name == "nt" and Path(sys.executable).name.casefold() != "pythonw.exe" and windowed.is_file():
+        subprocess.Popen([str(windowed), str(Path(__file__).resolve())])
+    else:
+        main()
