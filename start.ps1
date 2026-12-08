@@ -2,7 +2,10 @@ param(
     [Parameter(Mandatory)]
     [ValidateSet('Client', 'Server')]
     [string]$Mode,
-    [switch]$CheckOnly
+    [switch]$CheckOnly,
+    [switch]$InstallStartup,
+    [switch]$RunAtStartup,
+    [string]$SettingsDirectory = (Join-Path $env:LOCALAPPDATA 'LAN Uniqualizer Server')
 )
 
 $ErrorActionPreference = 'Stop'
@@ -81,10 +84,81 @@ function Select-Encoder {
     return 'libx264'
 }
 
+function Install-ServerStartup([string]$TokenFile) {
+    $taskName = 'LAN Uniqualizer Server'
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $principal = New-Object Security.Principal.WindowsPrincipal($identity)
+    if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+        throw 'Right-click install-server-startup.bat and select Run as administrator.'
+    }
+    $secret = Read-Host 'Enter the fixed client access key (blank keeps the existing key)' -AsSecureString
+    $buffer = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secret)
+    try {
+        $token = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($buffer)
+    } finally {
+        [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($buffer)
+    }
+    if ($token -and $token -notmatch '^[a-zA-Z0-9_-]{8,128}$') {
+        throw 'Use 8-128 letters, digits, underscores or hyphens for the key.'
+    }
+    if (-not $token -and -not (Test-Path -LiteralPath $TokenFile -PathType Leaf)) {
+        throw 'Enter a key to configure server startup.'
+    }
+    $task = Get-ScheduledTask -TaskName $taskName -TaskPath '\' -ErrorAction SilentlyContinue
+    if ($task -and $task.State -eq 'Running') {
+        Stop-ScheduledTask -InputObject $task
+        for ($attempt = 0; $attempt -lt 20; $attempt++) {
+            if (-not (Get-NetTCPConnection -LocalPort 8765 -State Listen -ErrorAction SilentlyContinue)) {
+                break
+            }
+            Start-Sleep -Milliseconds 250
+        }
+    }
+    if (Get-NetTCPConnection -LocalPort 8765 -State Listen -ErrorAction SilentlyContinue) {
+        throw 'Port 8765 is in use. Close the existing server window and rerun the installer.'
+    }
+    if ($token) {
+        New-Item -ItemType Directory -Path (Split-Path -Parent $TokenFile) -Force | Out-Null
+        [IO.File]::WriteAllText($TokenFile, $token, [Text.Encoding]::ASCII)
+    }
+    $env:UNIQUALIZER_TOKEN = (Get-Content -LiteralPath $TokenFile -Raw).Trim()
+
+    $action = New-ScheduledTaskAction -Execute (Join-Path $PSHOME 'powershell.exe') `
+        -Argument ('-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{0}" -Mode Server -RunAtStartup -SettingsDirectory "{1}"' -f $PSCommandPath, $SettingsDirectory) `
+        -WorkingDirectory $PSScriptRoot
+    $trigger = New-ScheduledTaskTrigger -AtStartup
+    $account = New-ScheduledTaskPrincipal -UserId $identity.Name -LogonType S4U -RunLevel Limited
+    $options = New-ScheduledTaskSettingsSet -StartWhenAvailable -ExecutionTimeLimit ([TimeSpan]::Zero) `
+        -RestartCount 5 -RestartInterval (New-TimeSpan -Minutes 1) `
+        -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew
+    Register-ScheduledTask -TaskName $taskName -TaskPath '\' -Action $action -Trigger $trigger `
+        -Principal $account -Settings $options -Force | Out-Null
+    $ruleName = 'LAN-Uniqualizer-Server-8765'
+    if (-not (Get-NetFirewallRule -Name $ruleName -ErrorAction SilentlyContinue)) {
+        New-NetFirewallRule -Name $ruleName -DisplayName $taskName -Direction Inbound -Action Allow `
+            -Protocol TCP -LocalPort 8765 -Profile Private -RemoteAddress LocalSubnet | Out-Null
+    }
+    Start-ScheduledTask -TaskName $taskName -TaskPath '\'
+    for ($attempt = 0; $attempt -lt 20; $attempt++) {
+        try {
+            $health = Invoke-RestMethod -Uri 'http://127.0.0.1:8765/v1/health' -TimeoutSec 2 `
+                -Headers @{ Authorization = ('Bearer ' + $env:UNIQUALIZER_TOKEN) }
+            if ($health.version -eq 1) {
+                Write-Host 'The server is running and will start automatically when Windows boots.'
+                return
+            }
+        } catch {
+            Start-Sleep -Seconds 1
+        }
+    }
+    throw 'Startup is registered, but the server did not respond. Check the task and server-startup.log.'
+}
+
 try {
     Update-Path
     $python = Find-Python
     if (-not $python) {
+        if ($RunAtStartup) { throw 'Python is unavailable. Rerun the startup installer.' }
         Install-Dependency 'Python.Python.3.13'
         $python = Find-Python
         if (-not $python) {
@@ -100,6 +174,7 @@ try {
     }
 
     if (-not (Test-FFmpeg)) {
+        if ($RunAtStartup) { throw 'FFmpeg is unavailable. Rerun the startup installer.' }
         Install-Dependency 'Gyan.FFmpeg'
         if (-not (Test-FFmpeg)) {
             throw 'FFmpeg or ffprobe was not found after installation. Check PATH.'
@@ -109,9 +184,19 @@ try {
     Write-Host "Encoder: $encoder"
     if ($CheckOnly) { exit 0 }
 
+    $settings = $SettingsDirectory
+    $tokenFile = Join-Path $settings 'token.txt'
+    if ($InstallStartup) {
+        Install-ServerStartup $tokenFile
+        exit 0
+    }
+    if ($RunAtStartup) {
+        $env:UNIQUALIZER_TOKEN = (Get-Content -LiteralPath $tokenFile -Raw).Trim()
+        & $python -u (Join-Path $PSScriptRoot 'server\server.py') --host 0.0.0.0 --encoder $encoder `
+            --startup-log (Join-Path $settings 'server-startup.log')
+        exit $LASTEXITCODE
+    }
     if (-not $env:UNIQUALIZER_TOKEN) {
-        $settings = Join-Path $env:LOCALAPPDATA 'LAN Uniqualizer Server'
-        $tokenFile = Join-Path $settings 'token.txt'
         if (-not (Test-Path -LiteralPath $tokenFile -PathType Leaf)) {
             New-Item -ItemType Directory -Path $settings -Force | Out-Null
             $token = & $python -c 'import secrets; print(secrets.token_urlsafe(32))'
@@ -135,6 +220,9 @@ try {
     & $python (Join-Path $PSScriptRoot 'server\server.py') --host 0.0.0.0 --encoder $encoder
     exit $LASTEXITCODE
 } catch {
+    if ($RunAtStartup) {
+        $_.Exception.Message | Set-Content -LiteralPath (Join-Path $SettingsDirectory 'server-startup.log') -Encoding UTF8
+    }
     Write-Host $_.Exception.Message -ForegroundColor Red
     exit 1
 }

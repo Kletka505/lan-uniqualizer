@@ -168,7 +168,11 @@ def main():
     parser.add_argument("--data", type=Path, default=PROCESSOR.parent / "data")
     parser.add_argument("--max-mib", type=int, default=4096)
     parser.add_argument("--encoder", choices=["h264_nvenc", "libx264"], default="h264_nvenc")
+    parser.add_argument("--startup-log", type=Path)
     args = parser.parse_args()
+    if args.startup_log:
+        log = args.startup_log.open("w", encoding="utf-8", buffering=1)
+        sys.stdout = sys.stderr = log
     token = os.environ.get("UNIQUALIZER_TOKEN")
     if not token or not token.isascii():
         parser.error("Set UNIQUALIZER_TOKEN to a shared ASCII token")

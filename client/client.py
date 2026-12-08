@@ -59,6 +59,12 @@ def publish(source, destination, temp):
         temp.unlink()
 
 
+def output_root(source, destination):
+    # A UNC share root has an anchor but no final path component.
+    name = source.name or source.drive.rsplit("\\", 1)[-1].rstrip(":")
+    return destination / name
+
+
 def deliver(batch, job, token):
     source = Path(batch["source"]) / job["relative"]
     base = batch["server"]
@@ -90,7 +96,7 @@ def deliver(batch, job, token):
         raise ValueError("Недопустимое имя файла от сервера")
     replacing = batch["mode"] == "replace"
     directory = source.parent if replacing else (
-        Path(batch["destination"]) / Path(batch["source"]).name / Path(job["relative"]).parent
+        output_root(Path(batch["source"]), Path(batch["destination"])) / Path(job["relative"]).parent
     )
     directory.mkdir(parents=True, exist_ok=True)
     destination = directory / name
@@ -162,7 +168,10 @@ def run(batch, token, events):
 
 def scan(source):
     jobs = []
-    for directory, subdirs, files in source.walk():
+    def fail_on_error(error):
+        raise error
+
+    for directory, subdirs, files in source.walk(on_error=fail_on_error):
         subdirs[:] = [name for name in subdirs if not (
             (directory / name).is_symlink() or (directory / name).is_junction()
         )]
@@ -241,7 +250,7 @@ def main():
                     if not destination.get() or not Path(destination.get()).is_dir():
                         raise ValueError("Выберите папку результатов")
                     dst = str(Path(destination.get()).resolve())
-                    output = Path(dst) / src.name
+                    output = output_root(src, Path(dst))
                     if output == src or output.is_relative_to(src):
                         raise ValueError("Выберите папку результатов вне папки с исходниками")
                 jobs = scan(src)
