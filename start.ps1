@@ -77,13 +77,6 @@ function Test-FFmpeg {
                   (Get-Command ffprobe.exe -ErrorAction SilentlyContinue))
 }
 
-function Select-Encoder {
-    $ErrorActionPreference = 'Continue'
-    & ffmpeg.exe -hide_banner -loglevel error -f lavfi -i 'color=s=128x128:d=0.1' -frames:v 1 -c:v h264_nvenc -f null - 2>$null
-    if ($LASTEXITCODE -eq 0) { return 'h264_nvenc' }
-    return 'libx264'
-}
-
 function Install-ServerStartup([string]$TokenFile) {
     $taskName = 'LAN Uniqualizer Server'
     $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
@@ -186,21 +179,22 @@ try {
             throw 'FFmpeg or ffprobe was not found after installation. Check PATH.'
         }
     }
-    $encoder = Select-Encoder
-    Write-Host "Encoder: $encoder"
-    if ($CheckOnly) { exit 0 }
+    $launcher = Join-Path $PSScriptRoot 'updater.py'
+    if ($CheckOnly) {
+        & $python $launcher server --check-encoder
+        exit $LASTEXITCODE
+    }
 
     $settings = $SettingsDirectory
     $tokenFile = Join-Path $settings 'token.txt'
     $serverData = Join-Path $PSScriptRoot 'server\data'
-    $launcher = Join-Path $PSScriptRoot 'updater.py'
     if ($InstallStartup) {
         Install-ServerStartup $tokenFile
         exit 0
     }
     if ($RunAtStartup) {
         $env:UNIQUALIZER_TOKEN = (Get-Content -LiteralPath $tokenFile -Raw).Trim()
-        & $python -u $launcher server --host 0.0.0.0 --encoder $encoder --data $serverData `
+        & $python -u $launcher server --host 0.0.0.0 --data $serverData `
             --startup-log (Join-Path $settings 'server-startup.log')
         exit $LASTEXITCODE
     }
@@ -225,7 +219,7 @@ try {
     }
     Write-Host "Client access key: $env:UNIQUALIZER_TOKEN"
     Write-Host 'Use http://<server-LAN-IP>:8765 on each client.'
-    & $python $launcher server --host 0.0.0.0 --encoder $encoder --data $serverData
+    & $python $launcher server --host 0.0.0.0 --data $serverData
     exit $LASTEXITCODE
 } catch {
     if ($RunAtStartup) {

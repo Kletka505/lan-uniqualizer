@@ -64,6 +64,37 @@ def lock_data(root):
         yield
 
 
+def probe_nvenc(sessions=1):
+    command = [
+        "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-f", "lavfi",
+        "-i", "color=s=640x360:r=30:d=0.2,format=yuv420p",
+    ]
+    for _ in range(sessions):
+        command += ["-map", "0:v:0", "-c:v", "h264_nvenc", "-preset", "p5", "-f", "null", "-"]
+    result = subprocess.run(command, capture_output=True, encoding="utf-8", errors="replace", timeout=20)
+    if result.returncode == 0:
+        return ""
+    return next((line.strip() for line in result.stderr.splitlines() if line.strip()),
+                f"FFmpeg exit code {result.returncode}")
+
+
+def encoder_settings(requested, workers):
+    encoder = requested
+    diagnostic = ""
+    if requested == "auto":
+        try:
+            diagnostic = probe_nvenc()
+        except (OSError, subprocess.TimeoutExpired) as error:
+            diagnostic = str(error)
+        encoder = "libx264" if diagnostic else "h264_nvenc"
+    if workers is None and encoder == "h264_nvenc":
+        try:
+            return encoder, 1 if probe_nvenc(2) else 2, diagnostic
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    return encoder, workers if workers is not None else 1, diagnostic
+
+
 def processing_error(log, error):
     if isinstance(error, subprocess.CalledProcessError):
         if error.stderr:
@@ -166,6 +197,8 @@ def worker(server, encoder):
         for state in states:
             try:
                 with server.upload_lock:
+                    if state.parent.name in server.processing:
+                        continue
                     status = read_state(state.parent).get("status")
                     if status == "delivered" and server.downloads.get(state.parent.name):
                         continue
@@ -174,10 +207,15 @@ def worker(server, encoder):
                     if status not in {"queued", "processing"}:
                         continue
                     write_json(state, {"status": "processing"})
-                result = process(state.parent, encoder)
-                with server.upload_lock:
-                    write_json(state, result)
-                    cleanup(state.parent, result["status"])
+                    server.processing.add(state.parent.name)
+                try:
+                    result = process(state.parent, encoder)
+                    with server.upload_lock:
+                        write_json(state, result)
+                        cleanup(state.parent, result["status"])
+                finally:
+                    with server.upload_lock:
+                        server.processing.remove(state.parent.name)
             except (OSError, ValueError) as error:
                 if not sharing_violation(error):
                     logging.error("Job %s: %s", state.parent.name, error)
@@ -191,7 +229,7 @@ def auto_update(server):
                 print(f"Update {release.name} downloaded. Waiting for the queue to finish.", flush=True)
                 while True:
                     with server.upload_lock:
-                        busy = server.uploading or server.downloads or any(
+                        busy = server.uploading or server.downloads or server.processing or any(
                             read_state(path.parent).get("status") in {"queued", "processing"}
                             for path in server.root.glob("*/state.json")
                         )
@@ -234,7 +272,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         if self.path == "/v1/health":
             self.reply(200, {"version": 1, "result_ack": True,
-                             "server_version": ".".join(map(str, updater.current(updater.ROOT)))})
+                             "server_version": ".".join(map(str, updater.current(updater.ROOT))),
+                             "encoder": self.server.encoder, "workers": self.server.workers,
+                             "encoder_diagnostic": self.server.encoder_diagnostic})
             return
         route = re.fullmatch(r"/v1/jobs/([0-9a-f]{32})(/result)?", self.path)
         if not route:
@@ -369,9 +409,21 @@ def main():
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--data", type=Path, default=PROCESSOR.parent / "data")
     parser.add_argument("--max-mib", type=int, default=4096)
-    parser.add_argument("--encoder", choices=["h264_nvenc", "libx264"], default="h264_nvenc")
+    parser.add_argument("--encoder", choices=["auto", "h264_nvenc", "libx264"], default="auto")
+    parser.add_argument("--workers", type=int, choices=range(1, 9), default=os.environ.get("UNIQUALIZER_WORKERS"))
     parser.add_argument("--startup-log", type=Path)
+    parser.add_argument("--check-encoder", action="store_true")
     args = parser.parse_args()
+    if args.workers is not None and args.workers not in range(1, 9):
+        parser.error("UNIQUALIZER_WORKERS must be between 1 and 8")
+    if not all(shutil.which(binary) for binary in ("ffmpeg", "ffprobe")):
+        parser.error("ffmpeg and ffprobe must be on PATH")
+    if args.check_encoder:
+        encoder, workers, diagnostic = encoder_settings(args.encoder, args.workers)
+        print(f"Encoder: {encoder} | Parallel jobs: {workers}")
+        if diagnostic:
+            print(f"NVENC unavailable: {diagnostic}")
+        return 0
     handlers = None
     if args.startup_log:
         args.startup_log.write_text("", encoding="utf-8")
@@ -380,11 +432,12 @@ def main():
     token = os.environ.get("UNIQUALIZER_TOKEN")
     if not token or not token.isascii():
         parser.error("Set UNIQUALIZER_TOKEN to a shared ASCII token")
-    if not all(shutil.which(binary) for binary in ("ffmpeg", "ffprobe")):
-        parser.error("ffmpeg and ffprobe must be on PATH")
     root = args.data.resolve()
     root.mkdir(parents=True, exist_ok=True)
     with lock_data(root), Server((args.host, args.port), Handler) as server:
+        encoder, workers, diagnostic = encoder_settings(args.encoder, args.workers)
+        if diagnostic:
+            logging.error("NVENC unavailable; using libx264: %s", diagnostic)
         startup_cleanup(root)
         server.root = root
         server.token = token
@@ -392,12 +445,18 @@ def main():
         server.upload_lock = threading.Lock()
         server.uploading = set()
         server.downloads = {}
+        server.processing = set()
+        server.encoder = encoder
+        server.workers = workers
+        server.encoder_diagnostic = diagnostic
         server.accepting_uploads = True
         server.restart_for_update = False
         server.wake = threading.Event()
-        threading.Thread(target=worker, args=(server, args.encoder), daemon=True).start()
+        for _ in range(workers):
+            threading.Thread(target=worker, args=(server, encoder), daemon=True).start()
         if os.environ.get("LAN_UNIQUALIZER_LAUNCHER"):
             threading.Thread(target=auto_update, args=(server,), daemon=True).start()
+        print(f"Encoder: {encoder} | Parallel jobs: {workers}", flush=True)
         print(f"Listening on http://{args.host}:{args.port}", flush=True)
         server.serve_forever()
         return updater.RESTART if server.restart_for_update else 0

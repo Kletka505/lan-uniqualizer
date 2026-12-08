@@ -11,6 +11,7 @@ import tkinter as tk
 import urllib.error
 import urllib.request
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 from urllib.parse import urlsplit
@@ -188,7 +189,7 @@ def output_root(source, destination):
     return destination / name
 
 
-def deliver(batch, job, token, stop):
+def deliver(batch, job, token, stop, manifest_lock):
     source = Path(batch["source"]) / job["relative"]
     base = batch["server"]
     route = "/v1/jobs/" + job["id"]
@@ -208,7 +209,7 @@ def deliver(batch, job, token, stop):
                 pass
         result = {"status": "queued"}
     while result["status"] in {"queued", "processing"}:
-        if stop.wait(2):
+        if stop.wait(0.5):
             raise StopRequested
         with request(base, token, route) as response:
             result = json.load(response)
@@ -217,7 +218,8 @@ def deliver(batch, job, token, stop):
         detail = result["error"]
         if "Проверьте processor.log" in detail:
             detail = f"{detail}\nЗадача: {job['id']} (ответ старого сервера или сохранённая ошибка)"
-        job["id"] = uuid.uuid4().hex
+        with manifest_lock:
+            job["id"] = uuid.uuid4().hex
         raise ValueError(detail)
     name = result["name"]
     if not re.fullmatch(r"[a-zA-Z0-9_ -][a-zA-Z0-9_. -]*\.mp4", name, re.I):
@@ -252,8 +254,9 @@ def deliver(batch, job, token, stop):
                 os.fsync(stream.fileno())
             if replacing and fingerprint(source) != job["fingerprint"]:
                 raise ValueError("Исходник изменился во время обработки")
-            job["publishing"] = True
-            save(batch)
+            with manifest_lock:
+                job["publishing"] = True
+                save(batch)
             check_stop(stop)
             publish(source, destination, temp)
         except Exception:
@@ -277,46 +280,73 @@ def run(batch, token, events, stop):
             events.put(("log", f"Версия сервера: {server_version}"))
         else:
             events.put(("log", "Сервер не сообщает версию. Проверьте, что запущен обновлённый экземпляр."))
-        errors = 0
-        for index, job in enumerate(batch["jobs"], 1):
-            if stop.is_set():
-                break
-            if not job.get("done"):
-                events.put(("log", f'{index}/{len(batch["jobs"])} — {job["relative"]}'))
-                try:
-                    deliver(batch, job, token, stop)
-                    job["done"] = True
-                except StopRequested:
+        workers = min(len(batch["jobs"]), max(1, min(8, int(health.get("workers", 1)))))
+        if health.get("encoder"):
+            events.put(("log", f"Кодировщик: {health['encoder']}. Параллельных задач: {workers}."))
+        if health.get("encoder_diagnostic"):
+            events.put(("log", f"NVENC недоступен: {health['encoder_diagnostic']}"))
+        manifest_lock = threading.Lock()
+        interrupted = threading.Event()
+        jobs = iter(enumerate(batch["jobs"], 1))
+
+        def run_jobs():
+            errors = 0
+            while not (stop.is_set() or interrupted.is_set()):
+                with manifest_lock:
+                    item = next(jobs, None)
+                if item is None:
                     break
-                except urllib.error.HTTPError as error:
-                    errors += 1
-                    detail = f"Сервер вернул ошибку HTTP {error.code}"
-                    with error:
-                        try:
-                            body = json.loads(error.read(4096))
-                            if isinstance(body, dict):
-                                detail = body.get("error", detail)
-                        except (OSError, ValueError):
-                            pass
-                    events.put(("log", f"  {detail}"))
-                    if error.code == 401:
+                index, job = item
+                label = f'{index}/{len(batch["jobs"])} — {job["relative"]}'
+                if not job.get("done"):
+                    events.put(("log", label))
+                    try:
+                        deliver(batch, job, token, stop, manifest_lock)
+                        with manifest_lock:
+                            job["done"] = True
+                            save(batch)
+                    except StopRequested:
                         break
-                except (urllib.error.URLError, TimeoutError) as error:
-                    if not stop.is_set():
-                        events.put(("log", f"Связь с сервером прервана: {error}"))
-                    break
-                except Exception as error:
-                    errors += 1
-                    events.put(("log", f"  Ошибка: {error}"))
-                save(batch)
-            if confirms_results and job.get("done") and not job.get("confirmed") and not stop.is_set():
-                try:
-                    with request(batch["server"], token, f'/v1/jobs/{job["id"]}/result', "DELETE"):
-                        pass
-                    job["confirmed"] = True
-                    save(batch)
-                except (OSError, urllib.error.URLError) as error:
-                    events.put(("log", f"  Видео сохранено. Сервер не подтвердил очистку копии: {error}"))
+                    except urllib.error.HTTPError as error:
+                        errors += 1
+                        detail = f"Сервер вернул ошибку HTTP {error.code}"
+                        with error:
+                            try:
+                                body = json.loads(error.read(4096))
+                                if isinstance(body, dict):
+                                    detail = body.get("error", detail)
+                            except (OSError, ValueError):
+                                pass
+                        events.put(("log", f"{label}\n  {detail}"))
+                        if error.code == 401:
+                            interrupted.set()
+                            break
+                    except (urllib.error.URLError, TimeoutError) as error:
+                        if not stop.is_set():
+                            events.put(("log", f"{label}\n  Связь с сервером прервана: {error}"))
+                        interrupted.set()
+                        break
+                    except Exception as error:
+                        errors += 1
+                        events.put(("log", f"{label}\n  Ошибка: {error}"))
+                        with manifest_lock:
+                            save(batch)
+                if confirms_results and job.get("done") and not job.get("confirmed") and not stop.is_set():
+                    try:
+                        with request(batch["server"], token, f'/v1/jobs/{job["id"]}/result', "DELETE"):
+                            pass
+                        with manifest_lock:
+                            job["confirmed"] = True
+                            save(batch)
+                    except OSError as error:
+                        events.put(("log", f"{label}\n  Видео сохранено. Очистка на сервере не подтверждена: {error}"))
+            return errors
+
+        errors = 0
+        if workers:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                futures = [pool.submit(run_jobs) for _ in range(workers)]
+                errors = sum(future.result() for future in futures)
         done = sum(bool(job.get("done")) for job in batch["jobs"])
         pending_cleanup = confirms_results and any(
             job.get("done") and not job.get("confirmed") for job in batch["jobs"]

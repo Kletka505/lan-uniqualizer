@@ -419,7 +419,7 @@ def build_video_filter(info: Dict, params: Dict, out_w: int, out_h: int, offset_
     """Build filter_complex for video transformation and layout."""
     W, H = out_w, out_h
 
-    vf_extra = _build_vf_extra(params)
+    vf_extra = _build_vf_extra(params, W, H)
     post = f",{vf_extra}" if vf_extra else ""
 
     # Effective dimensions after rotation
@@ -459,7 +459,7 @@ def build_video_filter(info: Dict, params: Dict, out_w: int, out_h: int, offset_
     return f"{crop_filter}[final]"
 
 
-def _build_vf_extra(params: Dict) -> str:
+def _build_vf_extra(params: Dict, out_w: int, out_h: int) -> str:
     """Build transformation filters from randomized params."""
     filters = []
 
@@ -470,7 +470,7 @@ def _build_vf_extra(params: Dict) -> str:
     if abs(params["zoom"] - 1.0) > 0.001:
         filters.append(
             f"scale=iw*{params['zoom']}:ih*{params['zoom']}:flags=lanczos,"
-            f"crop=iw/{params['zoom']}:ih/{params['zoom']}"
+            f"crop={out_w}:{out_h}"
         )
 
     eq_parts = []
