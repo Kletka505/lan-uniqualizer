@@ -15,7 +15,7 @@ SETTINGS = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "LAN Uniqualizer 
 API = "https://api.github.com/repos/Kletka505/lan-uniqualizer"
 FILES = {
     "client": ("VERSION", "updater.py", "client/client.py"),
-    "server": ("VERSION", "updater.py", "server/server.py", "server/uniqualizer-4.py"),
+    "server": ("VERSION", "updater.py", "start.ps1", "server/server.py", "server/uniqualizer-4.py"),
 }
 RESTART = 75
 
@@ -50,7 +50,7 @@ def install_archive(component, archive, expected_version):
     target = SETTINGS / component
     target.mkdir(parents=True, exist_ok=True)
     destination = target / ".".join(map(str, expected_version))
-    if destination.is_dir():
+    if destination.is_dir() and all((destination / name).is_file() for name in FILES[component]):
         return destination
     with tempfile.TemporaryDirectory(dir=target) as scratch:
         staging = Path(scratch) / "app"
@@ -68,11 +68,19 @@ def install_archive(component, archive, expected_version):
                 path.write_bytes(data)
         if current(staging) != expected_version:
             raise ValueError("Версия архива не совпала с версией на GitHub")
-        try:
-            staging.rename(destination)
-        except OSError:
-            if not destination.is_dir():
-                raise
+        if destination.is_dir():
+            # A previous updater may already have cached this version without its launcher.
+            for name in FILES[component]:
+                path = destination / name
+                if not path.is_file():
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    (staging / name).replace(path)
+        else:
+            try:
+                staging.rename(destination)
+            except OSError:
+                if not destination.is_dir():
+                    raise
     return destination
 
 
@@ -114,6 +122,8 @@ def main():
         runtime = selected(component, ROOT)
         entry = runtime / component / (component + ".py")
         code = subprocess.call([sys.executable, str(entry), *args])
+        if os.environ.get("LAN_UNIQUALIZER_SCHEDULED_RESTART") == "1":
+            return code
         if component != "server" or code != RESTART or selected(component, ROOT) == runtime:
             return code
 

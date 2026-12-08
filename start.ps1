@@ -5,6 +5,8 @@ param(
     [switch]$CheckOnly,
     [switch]$InstallStartup,
     [switch]$RunAtStartup,
+    [switch]$StartupWorker,
+    [string]$InstallationRoot = $PSScriptRoot,
     [string]$SettingsDirectory = (Join-Path $env:LOCALAPPDATA 'LAN Uniqualizer Server')
 )
 
@@ -77,6 +79,27 @@ function Test-FFmpeg {
                   (Get-Command ffprobe.exe -ErrorAction SilentlyContinue))
 }
 
+function Start-ServerDispatcher {
+    $baseVersion = [version](Get-Content -LiteralPath (Join-Path $InstallationRoot 'VERSION') -Raw).Trim()
+    $versions = Join-Path $env:LOCALAPPDATA 'LAN Uniqualizer Updates\server'
+    while ($true) {
+        $selected = Join-Path $InstallationRoot 'start.ps1'
+        $selectedVersion = $baseVersion
+        foreach ($folder in Get-ChildItem -LiteralPath $versions -Directory -ErrorAction SilentlyContinue) {
+            $candidate = [version]'0.0.0'
+            if ([version]::TryParse($folder.Name, [ref]$candidate) -and $candidate -gt $selectedVersion -and
+                (Test-Path -LiteralPath (Join-Path $folder.FullName 'start.ps1') -PathType Leaf)) {
+                $selected = Join-Path $folder.FullName 'start.ps1'
+                $selectedVersion = $candidate
+            }
+        }
+        & (Join-Path $PSHOME 'powershell.exe') -NoProfile -NonInteractive -ExecutionPolicy Bypass `
+            -File $selected -Mode Server -RunAtStartup -StartupWorker -InstallationRoot $InstallationRoot `
+            -SettingsDirectory $SettingsDirectory | Out-Host
+        if ($LASTEXITCODE -ne 75) { return $LASTEXITCODE }
+    }
+}
+
 function Install-ServerStartup([string]$TokenFile) {
     $taskName = 'LAN Uniqualizer Server'
     $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
@@ -137,8 +160,16 @@ function Install-ServerStartup([string]$TokenFile) {
             $health = Invoke-RestMethod -Uri 'http://127.0.0.1:8765/v1/health' -TimeoutSec 2 `
                 -Headers @{ Authorization = ('Bearer ' + $env:UNIQUALIZER_TOKEN) }
             if ($health.version -eq 1) {
-                Write-Host 'The server is running and will start automatically when Windows boots.'
-                return
+                if ($health.update_checked -or $attempt -eq 19 -or -not $health.updates_enabled) {
+                    Write-Host 'The server is running and will start automatically when Windows boots.'
+                    if ($health.update_checked -and -not $health.update_error) {
+                        Write-Host "GitHub update check passed. Server version: $($health.server_version)."
+                    } else {
+                        Write-Warning "GitHub update check has not succeeded yet. $($health.update_error)"
+                    }
+                    return
+                }
+                Start-Sleep -Seconds 1
             }
         } catch {
             Start-Sleep -Seconds 1
@@ -148,6 +179,9 @@ function Install-ServerStartup([string]$TokenFile) {
 }
 
 try {
+    if ($RunAtStartup -and -not $StartupWorker) {
+        exit (Start-ServerDispatcher)
+    }
     Update-Path
     $python = Find-Python
     if (-not $python) {
@@ -187,13 +221,14 @@ try {
 
     $settings = $SettingsDirectory
     $tokenFile = Join-Path $settings 'token.txt'
-    $serverData = Join-Path $PSScriptRoot 'server\data'
+    $serverData = Join-Path $InstallationRoot 'server\data'
     if ($InstallStartup) {
         Install-ServerStartup $tokenFile
         exit 0
     }
     if ($RunAtStartup) {
         $env:UNIQUALIZER_TOKEN = (Get-Content -LiteralPath $tokenFile -Raw).Trim()
+        $env:LAN_UNIQUALIZER_SCHEDULED_RESTART = '1'
         & $python -u $launcher server --host 0.0.0.0 --data $serverData `
             --startup-log (Join-Path $settings 'server-startup.log')
         exit $LASTEXITCODE

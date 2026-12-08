@@ -225,6 +225,8 @@ def auto_update(server):
     while True:
         try:
             release = updater.check("server")
+            server.update_error = ""
+            server.update_checked = True
             if release:
                 print(f"Update {release.name} downloaded. Waiting for the queue to finish.", flush=True)
                 while True:
@@ -241,6 +243,8 @@ def auto_update(server):
                 server.shutdown()
                 return
         except Exception as error:
+            server.update_error = str(error)
+            server.update_checked = True
             logging.error("Update check failed: %s", error)
         time.sleep(6 * 60 * 60)
 
@@ -274,7 +278,10 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(200, {"version": 1, "result_ack": True,
                              "server_version": ".".join(map(str, updater.current(updater.ROOT))),
                              "encoder": self.server.encoder, "workers": self.server.workers,
-                             "encoder_diagnostic": self.server.encoder_diagnostic})
+                             "encoder_diagnostic": self.server.encoder_diagnostic,
+                             "updates_enabled": self.server.updates_enabled,
+                             "update_checked": self.server.update_checked,
+                             "update_error": self.server.update_error})
             return
         route = re.fullmatch(r"/v1/jobs/([0-9a-f]{32})(/result)?", self.path)
         if not route:
@@ -449,12 +456,15 @@ def main():
         server.encoder = encoder
         server.workers = workers
         server.encoder_diagnostic = diagnostic
+        server.updates_enabled = bool(os.environ.get("LAN_UNIQUALIZER_LAUNCHER"))
+        server.update_checked = False
+        server.update_error = ""
         server.accepting_uploads = True
         server.restart_for_update = False
         server.wake = threading.Event()
         for _ in range(workers):
             threading.Thread(target=worker, args=(server, encoder), daemon=True).start()
-        if os.environ.get("LAN_UNIQUALIZER_LAUNCHER"):
+        if server.updates_enabled:
             threading.Thread(target=auto_update, args=(server,), daemon=True).start()
         print(f"Encoder: {encoder} | Parallel jobs: {workers}", flush=True)
         print(f"Listening on http://{args.host}:{args.port}", flush=True)
