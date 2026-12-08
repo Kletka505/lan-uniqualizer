@@ -11,7 +11,10 @@ import tkinter as tk
 import urllib.error
 import urllib.request
 import uuid
+from collections import defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from itertools import count
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 from urllib.parse import urlsplit
@@ -27,6 +30,7 @@ PARALLELISM_OPTIONS = ("Авто", *(str(count) for count in range(1, MAX_WORKER
 EXTENSIONS = {".mp4", ".mov", ".avi", ".mkv", ".wmv", ".flv", ".webm", ".m4v", ".3gp"}
 APP_DATA = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "LAN Uniqualizer"
 MANIFEST = APP_DATA / "batch.json"
+BATCHES = APP_DATA / "batches"
 SAVED_KEY = APP_DATA / "access-key.dpapi"
 SAVED_PARALLELISM = APP_DATA / "parallelism.txt"
 HTTP = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -34,6 +38,46 @@ HTTP = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 class StopRequested(Exception):
     pass
+
+
+class WorkSlots:
+    def __init__(self):
+        self.limit = 1
+        self.active = 0
+        self.waiting = deque()
+        self.last_batch = None
+        self.ready = threading.Condition()
+
+    def set_limit(self, limit):
+        with self.ready:
+            self.limit = limit
+            self.ready.notify_all()
+
+    @contextmanager
+    def claim(self, batch, stop, interrupted):
+        ticket = (object(), batch)
+        with self.ready:
+            self.waiting.append(ticket)
+            try:
+                while True:
+                    if stop.is_set() or interrupted.is_set():
+                        raise StopRequested
+                    next_ticket = next((item for item in self.waiting if item[1] != self.last_batch),
+                                       self.waiting[0])
+                    if self.active < self.limit and next_ticket is ticket:
+                        self.active += 1
+                        self.last_batch = batch
+                        break
+                    self.ready.wait(0.2)
+            finally:
+                self.waiting.remove(ticket)
+                self.ready.notify_all()
+        try:
+            yield
+        finally:
+            with self.ready:
+                self.active -= 1
+                self.ready.notify_all()
 
 
 def check_stop(stop):
@@ -50,11 +94,12 @@ def upload_chunks(stream, stop):
         yield chunk
 
 
-def save(batch):
-    APP_DATA.mkdir(parents=True, exist_ok=True)
-    temp = MANIFEST.with_suffix(".tmp")
+def save(batch, manifest=None):
+    manifest = manifest or MANIFEST
+    manifest.parent.mkdir(parents=True, exist_ok=True)
+    temp = manifest.with_suffix(".tmp")
     temp.write_text(json.dumps(batch, ensure_ascii=False), encoding="utf-8")
-    temp.replace(MANIFEST)
+    temp.replace(manifest)
 
 
 def protect_key(data, encrypt):
@@ -212,7 +257,7 @@ def output_root(source, destination):
     return destination / name
 
 
-def deliver(batch, job, token, stop, manifest_lock):
+def deliver(batch, job, token, stop, manifest_lock, manifest):
     source = Path(batch["source"]) / job["relative"]
     base = batch["server"]
     route = "/v1/jobs/" + job["id"]
@@ -279,7 +324,7 @@ def deliver(batch, job, token, stop, manifest_lock):
                 raise ValueError("Исходник изменился во время обработки")
             with manifest_lock:
                 job["publishing"] = True
-                save(batch)
+                save(batch, manifest)
             check_stop(stop)
             publish(source, destination, temp)
         except Exception:
@@ -292,7 +337,9 @@ def deliver(batch, job, token, stop, manifest_lock):
         source.unlink()
 
 
-def run(batch, token, events, stop, requested_workers=None):
+def run(batch, token, events, stop, requested_workers=None, manifest=None, slots=None):
+    manifest = manifest or MANIFEST
+    slots = slots or WorkSlots()
     try:
         check_stop(stop)
         with request(batch["server"], token, "/v1/health") as response:
@@ -320,7 +367,9 @@ def run(batch, token, events, stop, requested_workers=None):
             else:
                 events.put(("log", "Для увеличения лимита из клиента обновите сервер до версии 0.2.9."))
         server_workers = max(1, min(MAX_WORKERS, int(parallelism.get("workers", 1))))
-        workers = min(len(batch["jobs"]), server_workers, requested_workers or server_workers)
+        limit = min(server_workers, requested_workers or server_workers)
+        slots.set_limit(limit)
+        workers = min(len(batch["jobs"]), limit)
         if requested_workers and requested_workers > server_workers:
             events.put(("log", f"Выбрано задач: {requested_workers}. Лимит сервера: {server_workers}."))
             if parallelism.get("parallelism_note"):
@@ -345,10 +394,11 @@ def run(batch, token, events, stop, requested_workers=None):
                 if not job.get("done"):
                     events.put(("log", label))
                     try:
-                        deliver(batch, job, token, stop, manifest_lock)
+                        with slots.claim(manifest, stop, interrupted):
+                            deliver(batch, job, token, stop, manifest_lock, manifest)
                         with manifest_lock:
                             job["done"] = True
-                            save(batch)
+                            save(batch, manifest)
                     except StopRequested:
                         break
                     except urllib.error.HTTPError as error:
@@ -366,14 +416,14 @@ def run(batch, token, events, stop, requested_workers=None):
                         errors += 1
                         events.put(("log", f"{label}\n  Ошибка: {error}"))
                         with manifest_lock:
-                            save(batch)
+                            save(batch, manifest)
                 if confirms_results and job.get("done") and not job.get("confirmed") and not stop.is_set():
                     try:
                         with request(batch["server"], token, f'/v1/jobs/{job["id"]}/result', "DELETE"):
                             pass
                         with manifest_lock:
                             job["confirmed"] = True
-                            save(batch)
+                            save(batch, manifest)
                     except OSError as error:
                         events.put(("log", f"{label}\n  Видео сохранено. Очистка на сервере не подтверждена: {error}"))
             return errors
@@ -388,7 +438,7 @@ def run(batch, token, events, stop, requested_workers=None):
             job.get("done") and not job.get("confirmed") for job in batch["jobs"]
         )
         if done == len(batch["jobs"]) and not pending_cleanup:
-            MANIFEST.unlink(missing_ok=True)
+            manifest.unlink(missing_ok=True)
         elif stop.is_set():
             events.put(("log", "Пакет остановлен. Нажмите «Возобновить пакет», чтобы продолжить."))
         events.put(("log", f"Готово: {done}/{len(batch['jobs'])}. Ошибок: {errors}."))
@@ -419,168 +469,314 @@ def scan(source):
     return jobs
 
 
+class BatchTab:
+    def __init__(self, notebook, number, manifest, pending, settings, activate, remove):
+        self.notebook = notebook
+        self.number = number
+        self.manifest = manifest
+        self.settings = settings
+        self.activate = activate
+        self.events = queue.Queue()
+        self.stop = threading.Event()
+        self.active = None
+        self.status = "Пауза" if pending else ""
+        self.frame = ttk.Frame(notebook, padding=12)
+        self.frame.columnconfigure(1, weight=1)
+        self.frame.rowconfigure(4, weight=1)
+        self.source = tk.StringVar(value=pending.get("source", ""))
+        self.destination = tk.StringVar(value=pending.get("destination", ""))
+        self.mode = tk.StringVar(value=pending.get("mode", "save"))
+
+        for row, (label, field) in enumerate([
+            ("Папка с видео", self.source), ("Папка результатов", self.destination),
+        ]):
+            ttk.Label(self.frame, text=label).grid(row=row, column=0, sticky="w", pady=4)
+            entry = ttk.Entry(self.frame, textvariable=field, exportselection=False)
+            entry.grid(row=row, column=1, sticky="ew", padx=8)
+            bind_clipboard(entry)
+            ttk.Button(self.frame, text="Выбрать…", command=lambda field=field: self.choose(field)).grid(
+                row=row, column=2,
+            )
+        modes = ttk.Frame(self.frame)
+        modes.grid(row=2, column=0, columnspan=3, sticky="w", pady=8)
+        ttk.Radiobutton(modes, text="Сохранить исходники", variable=self.mode, value="save").pack(side="left")
+        ttk.Radiobutton(modes, text="Заменить исходники", variable=self.mode, value="replace").pack(side="left")
+
+        actions = ttk.Frame(self.frame)
+        actions.grid(row=3, column=0, columnspan=3, sticky="w")
+        self.begin = ttk.Button(actions, text="Начать", command=self.start)
+        self.begin.pack(side="left")
+        self.resume = ttk.Button(actions, text="Возобновить пакет", command=lambda: self.start(True))
+        self.resume.pack(side="left", padx=8)
+        if not manifest.exists():
+            self.resume.state(["disabled"])
+        self.stop_button = ttk.Button(actions, text="Стоп", command=self.stop_batch, state="disabled")
+        self.stop_button.pack(side="left")
+        ttk.Button(actions, text="Копировать журнал",
+                   command=lambda: put_clipboard(self.log, self.log.get("1.0", "end-1c"))).pack(side="left", padx=8)
+        self.close_button = ttk.Button(actions, text="Закрыть вкладку", command=lambda: remove(self))
+        self.close_button.pack(side="left")
+
+        self.log = tk.Text(self.frame, state="disabled", wrap="word", height=12, exportselection=False)
+        self.log.grid(row=4, column=0, columnspan=3, sticky="nsew", pady=(10, 0))
+        bind_clipboard(self.log, readonly=True)
+        notebook.add(self.frame)
+        self.source.trace_add("write", lambda *_: self.update_title())
+        self.update_title()
+
+    def title(self):
+        name = Path(self.source.get()).name or "Папка"
+        return f"{self.number}. {name}"
+
+    def update_title(self):
+        title = self.title()
+        if len(title) > 26:
+            title = title[:25] + "…"
+        if self.status:
+            title += f" · {self.status}"
+        self.notebook.tab(self.frame, text=title)
+
+    def choose(self, field):
+        selected = filedialog.askdirectory(parent=self.frame)
+        if selected:
+            field.set(selected)
+
+    def start(self, resume=False):
+        try:
+            if resume:
+                batch = json.loads(self.manifest.read_text(encoding="utf-8"))
+                secret, _, requested = self.settings(batch["server"])
+                if "direct_output" not in batch and not any(
+                    job.get("done") or job.get("publishing") for job in batch["jobs"]
+                ):
+                    batch["direct_output"] = True
+            else:
+                secret, base, requested = self.settings()
+                if self.manifest.exists() and not messagebox.askyesno(
+                    "Новый пакет", "Отказаться от возобновления предыдущего пакета в этой вкладке?",
+                    parent=self.frame, default=messagebox.NO,
+                ):
+                    return
+                if not self.source.get() or not Path(self.source.get()).is_dir():
+                    raise ValueError("Выберите папку с видео")
+                source = Path(self.source.get()).resolve()
+                destination = ""
+                if self.mode.get() == "save":
+                    if not self.destination.get() or not Path(self.destination.get()).is_dir():
+                        raise ValueError("Выберите папку результатов")
+                    destination = str(Path(self.destination.get()).resolve())
+                jobs = scan(source)
+                if not jobs:
+                    raise ValueError("В папке нет поддерживаемых видео")
+                if self.mode.get() == "replace" and not messagebox.askyesno(
+                    "Замена исходников",
+                    f"Папка: {source}\nВидео: {len(jobs)}\n"
+                    "Каждый исходник будет удалён после сохранения результата. Продолжить?",
+                    parent=self.frame,
+                ):
+                    return
+                batch = {"server": base, "source": str(source), "destination": destination,
+                         "mode": self.mode.get(), "direct_output": True, "jobs": jobs}
+            self.activate(self, batch, secret, requested)
+        except Exception as error:
+            messagebox.showerror("Не удалось запустить пакет", str(error), parent=self.frame)
+
+    def launch(self, batch, secret, requested, slots):
+        save(batch, self.manifest)
+        self.active = batch
+        self.status = "Идёт"
+        self.update_title()
+        self.events.put(("log", f'Пакет: {batch["source"]} → {batch["server"]}'))
+        self.begin.state(["disabled"])
+        self.resume.state(["disabled"])
+        self.close_button.state(["disabled"])
+        self.stop.clear()
+        self.stop_button.state(["!disabled"])
+        threading.Thread(target=run, args=(batch, secret, self.events, self.stop, requested,
+                                          self.manifest, slots), daemon=True).start()
+
+    def stop_batch(self):
+        if self.active is not None and not self.stop.is_set():
+            self.stop.set()
+            self.stop_button.state(["disabled"])
+            self.status = "Стоп…"
+            self.update_title()
+            self.events.put(("log", "Останавливаю пакет…"))
+
+    def refresh(self):
+        while not self.events.empty():
+            kind, message = self.events.get_nowait()
+            if kind == "finish":
+                self.active = None
+                pending = self.manifest.exists()
+                self.status = "Пауза" if pending else "Готово"
+                self.update_title()
+                self.begin.state(["!disabled"])
+                self.resume.state(["!disabled"] if pending else ["disabled"])
+                self.stop_button.state(["disabled"])
+                self.close_button.state(["!disabled"])
+            else:
+                self.log.configure(state="normal")
+                self.log.insert("end", message + "\n")
+                self.log.see("end")
+                self.log.configure(state="disabled")
+
+
 def main():
     root = tk.Tk()
-    root.title(f"LAN Uniqualizer {'.'.join(map(str, updater.current(updater.ROOT)))}")
-    root.minsize(680, 440)
+    title = f"LAN Uniqualizer {'.'.join(map(str, updater.current(updater.ROOT)))}"
+    root.title(title)
+    root.minsize(740, 470)
     frame = ttk.Frame(root, padding=16)
     frame.pack(fill="both", expand=True)
     frame.columnconfigure(1, weight=1)
-    frame.rowconfigure(7, weight=1)
-    events = queue.Queue()
-    stop = threading.Event()
-    pending = json.loads(MANIFEST.read_text(encoding="utf-8")) if MANIFEST.exists() else {}
-    address = tk.StringVar(value=pending.get("server", DEFAULT_SERVER))
+    frame.rowconfigure(4, weight=1)
+
+    batch_paths = sorted(BATCHES.glob("*.json"))
+    if MANIFEST.exists():
+        batch_paths.insert(0, MANIFEST)
+    saved_batches = []
+    for manifest in batch_paths:
+        try:
+            pending = json.loads(manifest.read_text(encoding="utf-8"))
+            if not isinstance(pending, dict) or not isinstance(pending.get("jobs"), list):
+                raise ValueError("Некорректный формат пакета")
+            saved_batches.append((manifest, pending, ""))
+        except (OSError, ValueError) as error:
+            saved_batches.append((manifest, {}, f"Не удалось прочитать пакет: {error}"))
+
+    address = tk.StringVar(value=next((batch["server"] for _, batch, _ in saved_batches if batch.get("server")),
+                                    DEFAULT_SERVER))
     try:
         initial_key = read_key()
     except (OSError, ValueError):
         initial_key = DEFAULT_TOKEN
-        events.put(("log", "Не удалось прочитать сохранённый ключ Windows."))
     token = tk.StringVar(value=initial_key)
-    source = tk.StringVar(value=pending.get("source", ""))
-    destination = tk.StringVar(value=pending.get("destination", ""))
-    mode = tk.StringVar(value=pending.get("mode", "save"))
     parallelism = tk.StringVar(value=read_parallelism())
+    tabs = {}
+    gates = defaultdict(WorkSlots)
+    numbers = count(1)
+    events = queue.Queue()
+    checking_updates = False
+    manual_update = False
+    closing = False
 
-    def choose(field):
-        selected = filedialog.askdirectory()
-        if selected:
-            field.set(selected)
-
-    for row, (label, field) in enumerate([
-        ("Сервер", address), ("Ключ доступа", token),
-        ("Папка с видео", source), ("Папка результатов", destination),
-    ]):
+    for row, (label, field) in enumerate([("Сервер", address), ("Ключ доступа", token)]):
         ttk.Label(frame, text=label).grid(row=row, column=0, sticky="w", pady=4)
         entry = ttk.Entry(frame, textvariable=field, show="*" if row == 1 else "", exportselection=False)
-        entry.grid(row=row, column=1, sticky="ew", padx=8)
+        entry.grid(row=row, column=1, sticky="ew", padx=(8, 0))
         bind_clipboard(entry)
-        if row >= 2:
-            ttk.Button(frame, text="Выбрать…", command=lambda field=field: choose(field)).grid(
-                row=row, column=2,
-            )
+    toolbar = ttk.Frame(frame)
+    toolbar.grid(row=2, column=0, columnspan=2, sticky="ew", pady=8)
+    ttk.Label(toolbar, text="Параллельных задач").pack(side="left")
+    parallelism_box = ttk.Combobox(toolbar, textvariable=parallelism, values=PARALLELISM_OPTIONS,
+                                   state="readonly", width=7)
+    parallelism_box.pack(side="left", padx=(8, 16))
+    notice = tk.StringVar()
+    ttk.Label(frame, textvariable=notice).grid(row=3, column=0, columnspan=2, sticky="w")
+    notebook = ttk.Notebook(frame)
+    notebook.grid(row=4, column=0, columnspan=2, sticky="nsew")
+    notebook.enable_traversal()
 
-    modes = ttk.Frame(frame)
-    modes.grid(row=4, column=0, columnspan=3, sticky="w", pady=8)
-    ttk.Radiobutton(modes, text="Сохранить исходники", variable=mode, value="save").pack(side="left")
-    ttk.Radiobutton(modes, text="Заменить исходники", variable=mode, value="replace").pack(side="left")
-    ttk.Label(frame, text="Параллельных задач").grid(row=5, column=0, sticky="w", pady=(0, 8))
-    parallelism_box = ttk.Combobox(frame, textvariable=parallelism, values=PARALLELISM_OPTIONS,
-                                   state="readonly", width=8)
-    parallelism_box.grid(row=5, column=1, sticky="w", padx=8, pady=(0, 8))
+    def remember_key():
+        try:
+            save_key(token.get().strip())
+        except (OSError, ValueError):
+            notice.set("Не удалось сохранить ключ для текущего пользователя Windows.")
+
+    def read_settings(server=None):
+        if closing or manual_update:
+            raise ValueError("Дождитесь завершения текущего действия в клиенте.")
+        secret = token.get().strip()
+        if not secret or not secret.isascii():
+            raise ValueError("Введите ключ доступа к серверу")
+        base = (server or address.get()).strip().rstrip("/")
+        parsed = urlsplit(base)
+        if parsed.scheme not in {"http", "https"} or not parsed.hostname or (
+            parsed.path or parsed.query or parsed.fragment or parsed.username
+        ):
+            raise ValueError(f"Укажите адрес сервера, например {DEFAULT_SERVER}")
+        remember_key()
+        selected = parallelism.get()
+        return secret, base, None if selected == PARALLELISM_OPTIONS[0] else int(selected)
 
     def remember_parallelism(_event):
         try:
             APP_DATA.mkdir(parents=True, exist_ok=True)
             SAVED_PARALLELISM.write_text(parallelism.get(), encoding="utf-8")
         except OSError:
-            events.put(("log", "Не удалось сохранить число параллельных задач."))
+            notice.set("Не удалось сохранить число параллельных задач.")
 
     parallelism_box.bind("<<ComboboxSelected>>", remember_parallelism)
-    log = tk.Text(frame, state="disabled", wrap="word", height=12, exportselection=False)
-    log.grid(row=7, column=0, columnspan=3, sticky="nsew", pady=(10, 0))
-    bind_clipboard(log, readonly=True)
 
-    def remember_key():
+    def activate(tab, batch, secret, requested):
+        if closing or manual_update:
+            return
+        source = Path(batch["source"])
+        for other in tabs.values():
+            if other.active is None:
+                continue
+            other_source = Path(other.active["source"])
+            overlaps = source.is_relative_to(other_source) or other_source.is_relative_to(source)
+            if overlaps and "replace" in (batch["mode"], other.active["mode"]):
+                raise ValueError(f"Папка пересекается с активным пакетом «{other.title()}». Сначала остановите его.")
+        tab.launch(batch, secret, requested, gates[batch["server"]])
+        refresh_controls()
+
+    def add_tab(manifest=None, pending=None, error=""):
+        manifest = manifest or BATCHES / f"{uuid.uuid4().hex}.json"
+        tab = BatchTab(notebook, next(numbers), manifest, pending or {}, read_settings, activate, remove_tab)
+        tabs[str(tab.frame)] = tab
+        if error:
+            tab.events.put(("log", error))
+        notebook.select(tab.frame)
+
+    def remove_tab(tab):
+        if tab.active is not None:
+            return
+        if tab.manifest.exists() and not messagebox.askyesno(
+            "Закрыть вкладку", "Убрать незавершённый пакет из списка? Продолжить его из этой вкладки уже не получится.",
+            parent=root, default=messagebox.NO,
+        ):
+            return
         try:
-            save_key(token.get().strip())
-        except (OSError, ValueError):
-            events.put(("log", "Не удалось сохранить ключ для текущего пользователя Windows."))
+            tab.manifest.unlink(missing_ok=True)
+        except OSError as error:
+            messagebox.showerror("Не удалось закрыть вкладку", str(error), parent=root)
+            return
+        del tabs[str(tab.frame)]
+        tab.frame.destroy()
+        if not tabs:
+            add_tab()
 
-    def close():
-        remember_key()
-        root.destroy()
+    def folder_menu():
+        menu.delete(0, "end")
+        for tab in tabs.values():
+            text = tab.title()
+            if tab.status:
+                text += f" · {tab.status}"
+            menu.add_command(label=text, command=lambda tab=tab: notebook.select(tab.frame))
 
-    root.protocol("WM_DELETE_WINDOW", close)
-
-    def start(resume=False):
-        try:
-            secret = token.get().strip()
-            if not secret or not secret.isascii():
-                raise ValueError("Введите ключ доступа к серверу")
-            remember_key()
-            if resume:
-                batch = json.loads(MANIFEST.read_text(encoding="utf-8"))
-                if "direct_output" not in batch and not any(
-                    job.get("done") or job.get("publishing") for job in batch["jobs"]
-                ):
-                    batch["direct_output"] = True
-                    save(batch)
-            else:
-                if MANIFEST.exists() and not messagebox.askyesno(
-                    "Новый пакет", "Отказаться от возобновления предыдущего пакета?",
-                ):
-                    return
-                base = address.get().strip().rstrip("/")
-                parsed = urlsplit(base)
-                if parsed.scheme not in {"http", "https"} or not parsed.hostname or (
-                    parsed.path or parsed.query or parsed.fragment or parsed.username
-                ):
-                    raise ValueError(f"Укажите адрес сервера, например {DEFAULT_SERVER}")
-                if not source.get() or not Path(source.get()).is_dir():
-                    raise ValueError("Выберите папку с видео")
-                src = Path(source.get()).resolve()
-                dst = ""
-                if mode.get() == "save":
-                    if not destination.get() or not Path(destination.get()).is_dir():
-                        raise ValueError("Выберите папку результатов")
-                    dst = str(Path(destination.get()).resolve())
-                jobs = scan(src)
-                if not jobs:
-                    raise ValueError("В папке нет поддерживаемых видео")
-                if mode.get() == "replace" and not messagebox.askyesno(
-                    "Замена исходников",
-                    f"Папка: {src}\nВидео: {len(jobs)}\n"
-                    "Каждый исходник будет удалён после сохранения результата. Продолжить?",
-                ):
-                    return
-                batch = {"server": base, "source": str(src), "destination": dst,
-                         "mode": mode.get(), "direct_output": True, "jobs": jobs}
-                save(batch)
-            events.put(("log", f'Пакет: {batch["source"]} → {batch["server"]}'))
-            begin.state(["disabled"])
-            resume_button.state(["disabled"])
-            update_button.state(["disabled"])
-            parallelism_box.state(["disabled"])
-            stop.clear()
-            stop_button.state(["!disabled"])
-            selected = parallelism.get()
-            requested = None if selected == PARALLELISM_OPTIONS[0] else int(selected)
-            threading.Thread(target=run, args=(batch, secret, events, stop, requested), daemon=True).start()
-        except Exception as error:
-            messagebox.showerror("Не удалось запустить пакет", str(error))
-
-    actions = ttk.Frame(frame)
-    actions.grid(row=6, column=0, columnspan=3, sticky="w")
-    begin = ttk.Button(actions, text="Начать", command=start)
-    begin.pack(side="left")
-    resume_button = ttk.Button(actions, text="Возобновить пакет", command=lambda: start(True))
-    resume_button.pack(side="left", padx=8)
-    if not pending:
-        resume_button.state(["disabled"])
-
-    def stop_batch():
-        stop.set()
-        stop_button.state(["disabled"])
-        events.put(("log", "Останавливаю пакет…"))
-
-    stop_button = ttk.Button(actions, text="Стоп", command=stop_batch, state="disabled")
-    stop_button.pack(side="left", padx=(0, 8))
-
-    checking_updates = False
+    new_button = ttk.Button(toolbar, text="Новая папка", command=add_tab)
+    new_button.pack(side="left")
+    jump = ttk.Menubutton(toolbar, text="Список папок")
+    menu = tk.Menu(jump, tearoff=False, postcommand=folder_menu)
+    jump.configure(menu=menu)
+    jump.pack(side="left", padx=8)
 
     def check_updates(automatic=False):
-        nonlocal checking_updates
+        nonlocal checking_updates, manual_update
+        if closing:
+            return
         if checking_updates:
             if not automatic:
-                events.put(("log", "Проверка уже идёт. Дождитесь результата и снова нажмите «Обновить»."))
+                notice.set("Проверка уже идёт. Дождитесь результата и снова нажмите «Обновить».")
             return
         checking_updates = True
-        if not automatic:
-            begin.state(["disabled"])
-            resume_button.state(["disabled"])
-            update_button.state(["disabled"])
-            events.put(("log", "Проверяю обновления на GitHub…"))
+        manual_update = not automatic
+        if manual_update:
+            notice.set("Проверяю обновления на GitHub…")
+            refresh_controls()
 
         def fetch_update():
             try:
@@ -588,39 +784,50 @@ def main():
                 path = cached if cached != updater.ROOT else updater.check("client")
                 events.put(("startup_update" if automatic else "update", path.name if path else ""))
             except Exception as error:
-                if automatic:
-                    events.put(("startup_update", ""))
-                else:
-                    events.put(("log", f"Не удалось обновить клиент: {error}"))
-                    events.put(("update_failed", ""))
+                events.put(("startup_update" if automatic else "update_failed", "" if automatic else str(error)))
 
         threading.Thread(target=fetch_update, daemon=True).start()
 
-    update_button = ttk.Button(actions, text="Обновить", command=check_updates)
+    update_button = ttk.Button(toolbar, text="Обновить", command=check_updates)
     update_button.pack(side="left")
-    ttk.Button(actions, text="Копировать журнал",
-               command=lambda: put_clipboard(log, log.get("1.0", "end-1c"))).pack(side="left", padx=8)
+
+    def refresh_controls():
+        busy = any(tab.active is not None for tab in tabs.values())
+        state = ["disabled"] if busy or closing or manual_update else ["!disabled"]
+        parallelism_box.state(state)
+        update_button.state(state)
+        new_button.state(["disabled"] if closing or manual_update else ["!disabled"])
+        return busy
+
+    def close():
+        nonlocal closing
+        closing = True
+        remember_key()
+        for tab in tabs.values():
+            tab.stop_batch()
+        if refresh_controls():
+            root.title(title + " — останавливаю пакеты…")
+        else:
+            root.destroy()
+
+    root.protocol("WM_DELETE_WINDOW", close)
 
     def refresh():
-        nonlocal checking_updates
+        nonlocal checking_updates, manual_update
+        for tab in tabs.values():
+            tab.refresh()
+        if closing and not refresh_controls():
+            root.destroy()
+            return
         while not events.empty():
             kind, message = events.get_nowait()
-            if kind == "finish":
-                begin.state(["!disabled"])
-                resume_button.state(["!disabled"] if MANIFEST.exists() else ["disabled"])
-                update_button.state(["!disabled"])
-                stop_button.state(["disabled"])
-                parallelism_box.state(["!disabled"])
-            elif kind == "startup_update":
-                checking_updates = False
-                if message:
-                    events.put(("log", f"Версия {message} скачана для текущего пользователя Windows. "
-                                "Нажмите «Обновить» или перезапустите клиент."))
+            checking_updates = False
+            manual_update = False
+            if kind == "startup_update" and message:
+                notice.set(f"Версия {message} скачана. Нажмите «Обновить» или перезапустите клиент.")
             elif kind == "update_failed":
-                checking_updates = False
-                events.put(("finish", ""))
+                notice.set(f"Не удалось обновить клиент: {message}")
             elif kind == "update":
-                checking_updates = False
                 if message:
                     try:
                         remember_key()
@@ -628,17 +835,17 @@ def main():
                         root.destroy()
                         return
                     except OSError as error:
-                        messagebox.showerror("Не удалось перезапустить клиент", str(error))
+                        messagebox.showerror("Не удалось перезапустить клиент", str(error), parent=root)
                 else:
-                    messagebox.showinfo("Обновление клиента", "Установлена последняя версия.")
-                events.put(("finish", ""))
-            else:
-                log.configure(state="normal")
-                log.insert("end", message + "\n")
-                log.see("end")
-                log.configure(state="disabled")
+                    notice.set("Установлена последняя версия.")
+        refresh_controls()
         root.after(100, refresh)
 
+    for manifest, pending, error in saved_batches:
+        add_tab(manifest, pending, error)
+    if not tabs:
+        add_tab()
+    notebook.select(next(iter(tabs.values())).frame)
     refresh()
     root.after(500, lambda: check_updates(automatic=True))
     root.mainloop()
