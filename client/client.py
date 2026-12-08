@@ -14,6 +14,7 @@ from tkinter import filedialog, messagebox, ttk
 from urllib.parse import urlsplit
 
 CHUNK = 1024 * 1024
+DEFAULT_SERVER = "http://192.168.3.108:8765"
 EXTENSIONS = {".mp4", ".mov", ".avi", ".mkv", ".wmv", ".flv", ".webm", ".m4v", ".3gp"}
 APP_DATA = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "LAN Uniqualizer"
 MANIFEST = APP_DATA / "batch.json"
@@ -183,7 +184,7 @@ def main():
     frame.rowconfigure(6, weight=1)
     events = queue.Queue()
     pending = json.loads(MANIFEST.read_text(encoding="utf-8")) if MANIFEST.exists() else {}
-    address = tk.StringVar(value=pending.get("server", "http://127.0.0.1:8765"))
+    address = tk.StringVar(value=pending.get("server", DEFAULT_SERVER))
     token = tk.StringVar()
     source = tk.StringVar(value=pending.get("source", ""))
     destination = tk.StringVar(value=pending.get("destination", ""))
@@ -231,7 +232,7 @@ def main():
                 if parsed.scheme not in {"http", "https"} or not parsed.hostname or (
                     parsed.path or parsed.query or parsed.fragment or parsed.username
                 ):
-                    raise ValueError("Укажите адрес сервера, например http://192.168.1.10:8765")
+                    raise ValueError(f"Укажите адрес сервера, например {DEFAULT_SERVER}")
                 if not source.get() or not Path(source.get()).is_dir():
                     raise ValueError("Выберите папку с видео")
                 src = Path(source.get()).resolve()
