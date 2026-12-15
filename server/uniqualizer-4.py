@@ -532,6 +532,7 @@ def generate_realistic_timestamp() -> str:
 
 
 LOCATION_TAG = "com.apple.quicktime.location.ISO6709"
+DATE_TAG = "com.apple.quicktime.creationdate"
 
 
 def build_metadata_args(info: Dict, device: Dict, base_location: Dict, device_meta: bool = True) -> Tuple[List[str], Dict[str, str]]:
@@ -556,7 +557,6 @@ def build_metadata_args(info: Dict, device: Dict, base_location: Dict, device_me
     # Base tags — always applied
     meta = [
         "-map_metadata", "-1",
-        "-metadata", f"creation_time={creation_time}",
         "-metadata:s:v:0", f"handler_name={video_handler}",
         "-metadata:s:v:0", "language=eng",
         "-metadata:s:v:0", f"creation_time={creation_time}",
@@ -575,7 +575,7 @@ def build_metadata_args(info: Dict, device: Dict, base_location: Dict, device_me
         gps_coords = randomize_gps(base_location)
         android_version = "13" if device["year"] >= 2022 else "12"
 
-        expected = {"make": device_make, "model": device_model,
+        expected = {"make": device_make, "model": device_model, DATE_TAG: creation_time,
                     "com.android.version": android_version, LOCATION_TAG: gps_coords}
         for key, value in expected.items():
             meta.extend(["-metadata", f"{key}={value}"])
@@ -587,6 +587,8 @@ def build_metadata_args(info: Dict, device: Dict, base_location: Dict, device_me
             "-metadata", f"comapplequicktimemodel={device_model}",
             "-metadata", f"xyz={gps_coords}",
         ]
+    else:
+        meta.extend(["-metadata", f"creation_time={creation_time}"])
 
     return meta, expected
 
@@ -806,7 +808,7 @@ def probe_metadata(video_path: Path) -> Dict:
     fmt = data.get("format", {})
     tags = fmt.get("tags", {})
     meta["major_brand"] = fmt.get("tags", {}).get("major_brand", "")
-    meta["creation_time"] = tags.get("creation_time", "")
+    meta["creation_time"] = tags.get(DATE_TAG, tags.get("creation_time", ""))
     meta["make"] = tags.get("make", "")
     meta["model"] = tags.get("model", "")
     meta["location_iso6709"] = tags.get(LOCATION_TAG, tags.get("comapplequicktimelocationiso6709", ""))

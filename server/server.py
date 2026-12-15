@@ -260,6 +260,7 @@ def worker(server, encoder):
 
 def auto_update(server):
     while True:
+        server.update_wake.clear()
         try:
             release = updater.check("server")
             server.update_error = ""
@@ -283,7 +284,7 @@ def auto_update(server):
             server.update_error = str(error)
             server.update_checked = True
             logging.error("Update check failed: %s", error)
-        time.sleep(6 * 60 * 60)
+        server.update_wake.wait(6 * 60 * 60)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -384,6 +385,13 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_PUT(self):
         if not self.authorize():
+            return
+        if self.path == "/v1/update":
+            if not self.server.updates_enabled:
+                self.reply(409, {"error": "Сервер запущен без автообновлений"})
+                return
+            self.server.update_wake.set()
+            self.reply(202, {"accepted": True})
             return
         if self.path == "/v1/parallelism":
             self.set_parallelism()
@@ -540,6 +548,7 @@ def main():
         server.updates_enabled = bool(os.environ.get("LAN_UNIQUALIZER_LAUNCHER"))
         server.update_checked = False
         server.update_error = ""
+        server.update_wake = threading.Event()
         server.accepting_uploads = True
         server.restart_for_update = False
         server.wake = threading.Event()

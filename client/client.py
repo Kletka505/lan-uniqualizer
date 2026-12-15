@@ -234,6 +234,19 @@ def http_error_detail(error):
     return detail
 
 
+def request_server_update(base, token):
+    try:
+        with request(base, token, "/v1/update", "PUT"):
+            return "Сервер принял запрос на проверку обновлений."
+    except urllib.error.HTTPError as error:
+        if error.code in (404, 405, 501):
+            error.close()
+            return "Сервер пока не поддерживает проверку по запросу клиента."
+        return f"Запрос обновления сервера: {http_error_detail(error)}"
+    except (OSError, ValueError) as error:
+        return f"Не удалось запросить обновление сервера: {error}"
+
+
 def matches(path, result):
     if not path.is_file() or path.is_symlink() or path.stat().st_size != result["size"]:
         return False
@@ -672,8 +685,12 @@ def main():
     parallelism_box = ttk.Combobox(toolbar, textvariable=parallelism, values=PARALLELISM_OPTIONS,
                                    state="readonly", width=7)
     parallelism_box.pack(side="left", padx=(8, 16))
+    status = ttk.Frame(frame)
+    status.grid(row=3, column=0, columnspan=2, sticky="ew")
     notice = tk.StringVar()
-    ttk.Label(frame, textvariable=notice).grid(row=3, column=0, columnspan=2, sticky="w")
+    ttk.Label(status, textvariable=notice).pack(anchor="w")
+    server_notice = tk.StringVar(value=os.environ.pop("LAN_UNIQUALIZER_UPDATE_NOTICE", ""))
+    ttk.Label(status, textvariable=server_notice).pack(anchor="w")
     notebook = ttk.Notebook(frame)
     notebook.grid(row=4, column=0, columnspan=2, sticky="nsew")
     notebook.enable_traversal()
@@ -777,8 +794,14 @@ def main():
         if manual_update:
             notice.set("Проверяю обновления на GitHub…")
             refresh_controls()
+        server_address, secret = address.get().strip().rstrip("/"), token.get().strip()
 
         def fetch_update():
+            if not automatic:
+                message = request_server_update(server_address, secret) if server_address and secret and secret.isascii() else (
+                    "Укажите адрес и ключ, чтобы запросить обновление сервера."
+                )
+                events.put(("server_update", message))
             try:
                 cached = updater.selected("client", updater.ROOT)
                 path = cached if cached != updater.ROOT else updater.check("client")
@@ -821,6 +844,9 @@ def main():
             return
         while not events.empty():
             kind, message = events.get_nowait()
+            if kind == "server_update":
+                server_notice.set(message)
+                continue
             checking_updates = False
             manual_update = False
             if kind == "startup_update" and message:
@@ -831,7 +857,8 @@ def main():
                 if message:
                     try:
                         remember_key()
-                        subprocess.Popen([sys.executable, str(updater.launcher()), "client"])
+                        env = {**os.environ, "LAN_UNIQUALIZER_UPDATE_NOTICE": server_notice.get()}
+                        subprocess.Popen([sys.executable, str(updater.launcher()), "client"], env=env)
                         root.destroy()
                         return
                     except OSError as error:
