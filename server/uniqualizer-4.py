@@ -531,15 +531,12 @@ def generate_realistic_timestamp() -> str:
     return past.strftime("%Y-%m-%dT%H:%M:%S.000000Z")
 
 
-def build_metadata_args(info: Dict, device: Dict, base_location: Dict, device_meta: bool = True) -> Tuple[List[str], str, str, str]:
+LOCATION_TAG = "com.apple.quicktime.location.ISO6709"
+
+
+def build_metadata_args(info: Dict, device: Dict, base_location: Dict, device_meta: bool = True) -> Tuple[List[str], Dict[str, str]]:
     """Generate ffmpeg metadata args with randomized device/GPS/container."""
     creation_time = generate_realistic_timestamp()
-
-    # Container brand rotation
-    container_brand = random.choices(
-        ["mp42", "mp41", "isom", "avc1"],
-        weights=[0.5, 0.2, 0.2, 0.1]
-    )[0]
 
     # Handler names by device brand
     device_brand = device.get("brand", "Samsung")
@@ -560,7 +557,6 @@ def build_metadata_args(info: Dict, device: Dict, base_location: Dict, device_me
     meta = [
         "-map_metadata", "-1",
         "-metadata", f"creation_time={creation_time}",
-        "-metadata", f"compatible_brands={container_brand}{container_brand[:3]}1",
         "-metadata:s:v:0", f"handler_name={video_handler}",
         "-metadata:s:v:0", "language=eng",
         "-metadata:s:v:0", f"creation_time={creation_time}",
@@ -574,24 +570,40 @@ def build_metadata_args(info: Dict, device: Dict, base_location: Dict, device_me
     device_make = device_brand
     device_model = device["model"]
 
+    expected = {}
     if device_meta:
         gps_coords = randomize_gps(base_location)
         android_version = "13" if device["year"] >= 2022 else "12"
 
+        expected = {"make": device_make, "model": device_model,
+                    "com.android.version": android_version, LOCATION_TAG: gps_coords}
+        for key, value in expected.items():
+            meta.extend(["-metadata", f"{key}={value}"])
         meta += [
-            "-metadata", f"make={device_make}",
-            "-metadata", f"model={device_model}",
-            "-metadata", f"com.android.version={android_version}",
             "-metadata", f"com.android.manufacturer={device_make}",
             "-metadata", f"com.android.model={device_model}",
             "-metadata", f"com.android.capture.fps={_fps_to_float(info['fps']):.1f}",
             "-metadata", f"comapplequicktimemake={device_make}",
             "-metadata", f"comapplequicktimemodel={device_model}",
-            "-metadata", f"comapplequicktimelocationiso6709={gps_coords}",
             "-metadata", f"xyz={gps_coords}",
         ]
 
-    return meta, creation_time, device_make, device_model
+    return meta, expected
+
+
+def verify_output(path: Path, expected: Dict[str, str]) -> None:
+    result = subprocess.run(
+        ["ffprobe", "-v", "error", "-select_streams", "v:0",
+         "-show_entries", "stream=codec_type:format_tags", "-of", "json", str(path)],
+        capture_output=True, encoding="utf-8", check=True, timeout=60,
+    )
+    data = json.loads(result.stdout)
+    if not any(stream.get("codec_type") == "video" for stream in data.get("streams", [])):
+        raise ValueError("Output MP4 contains no video stream")
+    tags = data.get("format", {}).get("tags", {})
+    mismatched = [key for key, value in expected.items() if tags.get(key) != value]
+    if mismatched:
+        raise ValueError("Output MP4 has missing or incorrect metadata: " + ", ".join(mismatched))
 
 
 def _fps_to_float(fps_str: str) -> float:
@@ -662,7 +674,7 @@ def process_video(video_path: Path, args, upload_root: Path, out_w: int, out_h: 
 
     vf = build_video_filter(info, params, out_w, out_h, args.offset_x, args.offset_y)
     af = build_audio_filter(info, params)
-    meta_args, creation_time, dev_make, dev_model = build_metadata_args(
+    meta_args, expected_tags = build_metadata_args(
         info, device, base_location, device_meta=not args.no_device_meta
     )
 
@@ -707,7 +719,7 @@ def process_video(video_path: Path, args, upload_root: Path, out_w: int, out_h: 
         "-b:a", f"{audio_bitrate_kbps}k",
         "-ar", info["sample_rate"],
         "-pix_fmt", "yuv420p",
-        "-movflags", "+faststart",
+        "-movflags", "+faststart+use_metadata_tags" if expected_tags else "+faststart",
         "-fflags", "+bitexact",
         "-flags:v", "+bitexact",
         "-flags:a", "+bitexact",
@@ -755,6 +767,11 @@ def process_video(video_path: Path, args, upload_root: Path, out_w: int, out_h: 
         print(proc.stderr[-1500:])
         return None
 
+    try:
+        verify_output(out_path, expected_tags)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        out_path.unlink(missing_ok=True)
+        raise
     size_mb = out_path.stat().st_size / 1024 / 1024
     print(f"  [OK] {out_name} ({size_mb:.1f} MB)")
     return out_path
@@ -792,7 +809,8 @@ def probe_metadata(video_path: Path) -> Dict:
     meta["creation_time"] = tags.get("creation_time", "")
     meta["make"] = tags.get("make", "")
     meta["model"] = tags.get("model", "")
-    meta["location_iso6709"] = tags.get("comapplequicktimelocationiso6709", "")
+    meta["location_iso6709"] = tags.get(LOCATION_TAG, tags.get("comapplequicktimelocationiso6709", ""))
+    meta["android_version"] = tags.get("com.android.version", "")
 
     for s in data.get("streams", []):
         if s.get("codec_type") == "video":

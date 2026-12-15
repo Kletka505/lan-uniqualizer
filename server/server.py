@@ -182,14 +182,8 @@ def process(job, encoder):
             )
             output, = clips.glob("*.mp4")
             def inspect_output():
+                # The processor verifies the video stream and generated metadata before exiting.
                 with output.open("rb") as stream:
-                    probe = subprocess.check_output(
-                        ["ffprobe", "-v", "error", "-select_streams", "v:0",
-                         "-show_entries", "stream=codec_type", "-of", "csv=p=0", str(output)],
-                        timeout=60, stderr=subprocess.PIPE,
-                    )
-                    if probe.strip() != b"video":
-                        raise ValueError("В готовом MP4 нет видеодорожки")
                     return hashlib.file_digest(stream, "sha256").hexdigest(), output.stat().st_size
 
             digest, size = retry_locked(inspect_output)
